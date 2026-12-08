@@ -7,7 +7,7 @@ use super::{Episode, EpisodeWriter, EpisodicStore, SearchResult};
 
 /// A local store. Bind each database to a scope chosen by the application.
 #[derive(Clone)]
-pub struct SqliteMemory(Arc<Mutex<Connection>>);
+pub struct SqliteMemory(Arc<Mutex<Connection>>, Arc<tokio::sync::Semaphore>);
 
 #[derive(Debug, thiserror::Error)]
 pub enum SqliteMemoryError {
@@ -24,7 +24,7 @@ pub enum SqliteMemoryError {
 impl SqliteMemory {
     pub async fn open(path: impl AsRef<Path>) -> Result<Self, SqliteMemoryError> {
         let path = path.as_ref().to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
             let connection = Connection::open(path)?;
             connection.execute_batch(
                 "CREATE TABLE IF NOT EXISTS taru_episodes (
@@ -34,15 +34,23 @@ impl SqliteMemory {
                     episode TEXT NOT NULL
                 );",
             )?;
-            Ok(Self(Arc::new(Mutex::new(connection))))
+            Ok(Self(
+                Arc::new(Mutex::new(connection)),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            ))
         })
         .await?
     }
 
     /// Records an episode from application code. Duplicate IDs are rejected.
     pub async fn record(&self, episode: Episode) -> Result<(), SqliteMemoryError> {
+        let permit = Arc::clone(&self.1)
+            .acquire_owned()
+            .await
+            .expect("connection semaphore never closes");
         let connection = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
+            let _permit = permit;
             let payload = serde_json::to_string(&episode)?;
             connection.lock().map_err(|_| SqliteMemoryError::Lock)?.execute(
                 "INSERT INTO taru_episodes (id, recorded_seconds, content, episode) VALUES (?1, ?2, ?3, ?4)",
@@ -64,8 +72,13 @@ impl SqliteMemory {
         if terms.is_empty() || limit == 0 {
             return Ok(Vec::new());
         }
+        let permit = Arc::clone(&self.1)
+            .acquire_owned()
+            .await
+            .expect("connection semaphore never closes");
         let connection = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
+            let _permit = permit;
             let filter = vec!["instr(lower(content), ?) > 0"; terms.len()].join(" AND ");
             let limit = i64::try_from(limit).unwrap_or(i64::MAX);
             let sql = format!(

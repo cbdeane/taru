@@ -489,7 +489,7 @@ impl AgentRuntime {
                     return Err(ProviderError::InvalidToolCallId(call.call_id));
                 }
                 // Validate the whole batch before awaiting any invocation.
-                let invoke = tools.prepare(&call.name, call.arguments.clone())?;
+                let invoke = tools.prepare(&call.name, call.arguments.clone()).await?;
                 messages.push(ConversationItem::ToolCall {
                     call_id: call.call_id.clone(),
                     name: call.name,

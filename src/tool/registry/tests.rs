@@ -161,17 +161,18 @@ async fn direct_lazy_registration_isolated_from_other_agent_registries() {
     let empty = ToolRegistry::bind(Vec::new()).unwrap();
     let mut run = lazy.for_run();
     assert!(matches!(
-        run.prepare("echo", json!({"value":1})),
+        run.prepare("echo", json!({"value":1})).await,
         Err(ProviderError::ToolNotExposed(_))
     ));
     assert!(matches!(
-        empty.for_run().prepare("echo", json!({"value":1})),
+        empty.for_run().prepare("echo", json!({"value":1})).await,
         Err(ProviderError::UnregisteredTool(_))
     ));
     assert_eq!(eager.for_run().definitions()[0].name, "echo");
 
     let select = run
         .prepare(DISCOVERY_NAME, json!({"action":"select","path":"echo"}))
+        .await
         .unwrap();
     assert_eq!(
         run.invoke(
@@ -183,7 +184,7 @@ async fn direct_lazy_registration_isolated_from_other_agent_registries() {
         .unwrap()["name"],
         "echo"
     );
-    let invoke = run.prepare("echo", json!({"value":1})).unwrap();
+    let invoke = run.prepare("echo", json!({"value":1})).await.unwrap();
     assert_eq!(
         run.invoke(
             invoke,

@@ -251,7 +251,7 @@ mod linux {
             parameters["properties"]["name"]["enum"] = json!(names);
             let config = config.clone();
             let profile = Arc::clone(&profile);
-            Some(Tool::with_preparation(
+            Some(Tool::with_blocking_preparation(
                 ToolDefinition { name: if publish { PUBLISH_TOOL } else { DOWNLOAD_TOOL }.into(), description: description.into(), parameters },
                 move |tool, args| {
                     let Resource { name } = serde_json::from_value(args).map_err(|source| ProviderError::InvalidToolArguments { tool: tool.into(), source })?;
@@ -285,8 +285,8 @@ mod linux {
                     Ok((rule, Box::new(move || {
                         (Some(preview), Box::pin(async move {
                             let result = match snapshot {
-                                Some((before, mode, after)) => publish_file(&profile, &name, &before, mode, &after),
-                                None => download(&profile, &name, &url.expect("configured download")).await,
+                                Some((before, mode, after)) => crate::blocking::run(move || publish_file(&profile, &name, &before, mode, &after)).await.map_err(|error| ProviderError::Executor(io::Error::other(error).into()))?,
+                                None => download(profile, name, &url.expect("configured download")).await,
                             };
                             result.map_err(ProviderError::Executor)
                         }))
@@ -339,23 +339,60 @@ mod linux {
         Ok(lock)
     }
     async fn download(
-        profile: &SandboxProfile,
-        name: &str,
+        profile: Arc<SandboxProfile>,
+        name: String,
         url: &str,
     ) -> Result<serde_json::Value, ExecutorError> {
-        let directory = profile.workspace.as_ref().expect("checkout is initialized");
-        let mut file = tempfile::NamedTempFile::new_in(directory)?;
-        let len = fetch(url, MAX_ARTIFACT, &mut file).await?;
-        file.persist_noclobber(directory.join(name))
-            .map_err(|error| error.error)?;
-        Ok(json!({ "path": format!("/workspace/{name}"), "bytes": len }))
+        // Keep the private checkout alive even if the waiter is dropped while
+        // the worker is touching its temporary file.
+        let (mut file, mut profile) = crate::blocking::run(move || {
+            let directory = profile.workspace.as_ref().expect("checkout is initialized");
+            Ok::<_, io::Error>((tempfile::NamedTempFile::new_in(directory)?, profile))
+        })
+        .await
+        .map_err(io::Error::other)??;
+        let mut response = response(url).await?;
+        let mut len = 0;
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            len = count_bytes(len, chunk.len(), MAX_ARTIFACT)?;
+            (file, profile) = crate::blocking::run(move || {
+                file.write_all(&chunk)?;
+                Ok::<_, io::Error>((file, profile))
+            })
+            .await
+            .map_err(io::Error::other)??;
+        }
+        crate::blocking::run(move || {
+            let directory = profile.workspace.as_ref().expect("checkout is initialized");
+            file.persist_noclobber(directory.join(&name))
+                .map_err(|error| error.error)?;
+            Ok(json!({ "path": format!("/workspace/{name}"), "bytes": len }))
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     pub(in crate::executor) async fn fetch(
         url: &str,
         max_bytes: usize,
-        mut output: impl Write,
+        output: &mut Vec<u8>,
     ) -> Result<usize, ExecutorError> {
+        let mut response = response(url).await?;
+        let mut len = 0;
+        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
+            len = count_bytes(len, chunk.len(), max_bytes)?;
+            output.extend_from_slice(&chunk);
+        }
+        Ok(len)
+    }
+
+    fn count_bytes(len: usize, chunk: usize, max_bytes: usize) -> Result<usize, ExecutorError> {
+        len.checked_add(chunk)
+            .filter(|len| *len <= max_bytes)
+            .ok_or_else(|| ExecutorError::Rejected("download exceeds its byte limit".into()))
+    }
+
+    async fn response(url: &str) -> Result<reqwest::Response, ExecutorError> {
         let client = reqwest::Client::builder()
             .https_only(true)
             .no_proxy()
@@ -363,28 +400,170 @@ mod linux {
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(network_error)?;
-        let mut response = client.get(url).send().await.map_err(network_error)?;
+        let response = client.get(url).send().await.map_err(network_error)?;
         if !response.status().is_success() {
             return Err(ExecutorError::Rejected(format!(
                 "download returned HTTP {}",
                 response.status()
             )));
         }
-        let mut len = 0;
-        while let Some(chunk) = response.chunk().await.map_err(network_error)? {
-            len += chunk.len();
-            if len > max_bytes {
-                return Err(ExecutorError::Rejected(
-                    "download exceeds its byte limit".into(),
-                ));
-            }
-            output.write_all(&chunk)?;
-        }
-        Ok(len)
+        Ok(response)
     }
 
     fn network_error(error: reqwest::Error) -> ExecutorError {
         ExecutorError::Rejected(format!("HTTPS download failed: {}", error.without_url()))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::tool::registry::ToolRegistry;
+
+        #[tokio::test]
+        async fn subtree_publication_stays_bound_to_reviewed_tree() {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("src");
+            fs::create_dir(&source).unwrap();
+            fs::write(source.join("old"), "original").unwrap();
+            let profile = SandboxProfile::new()
+                .private_checkout(root.path())
+                .apply_changes("src", Permission::Ask)
+                .build()
+                .unwrap();
+            let profile = Arc::new(
+                crate::blocking::run(move || snapshot(&profile))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            let draft = profile.workspace.as_ref().unwrap().join("src");
+            fs::rename(draft.join("old"), draft.join("new")).unwrap();
+            fs::write(draft.join("new"), "reviewed").unwrap();
+            let registry = ToolRegistry::bind(Vec::new()).unwrap();
+            let mut run = registry.for_run();
+            for tool in tools(profile) {
+                run.add_builtin(tool);
+            }
+
+            let pending = run
+                .prepare(crate::executor::APPLY_TOOL, json!({"name":"src"}))
+                .await
+                .unwrap();
+            let result = run
+                .invoke(
+                    pending,
+                    |_, _, preview| async {
+                        assert!(preview.unwrap().contains("reviewed"));
+                        fs::write(source.join("old"), "conflict").unwrap();
+                        Ok(())
+                    },
+                    || {},
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ProviderError::Executor(ExecutorError::Rejected(reason))) if reason.contains("publication conflict"))
+            );
+            assert_eq!(fs::read_to_string(source.join("old")).unwrap(), "conflict");
+
+            fs::write(source.join("old"), "original").unwrap();
+            let pending = run
+                .prepare(crate::executor::APPLY_TOOL, json!({"name":"src"}))
+                .await
+                .unwrap();
+            run.invoke(
+                pending,
+                |_, _, preview| async {
+                    assert!(preview.unwrap().contains("reviewed"));
+                    fs::write(draft.join("new"), "not reviewed").unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .await
+            .unwrap();
+            assert!(!source.join("old").exists());
+            assert_eq!(fs::read_to_string(source.join("new")).unwrap(), "reviewed");
+        }
+
+        #[tokio::test]
+        async fn publication_stays_bound_to_reviewed_contents() {
+            let root = tempfile::tempdir().unwrap();
+            let source = root.path().join("note.txt");
+            fs::write(&source, "original").unwrap();
+            let profile = SandboxProfile::new()
+                .isolated_checkout(root.path())
+                .publish_file("note.txt", Permission::Ask)
+                .build()
+                .unwrap();
+            let profile = Arc::new(
+                crate::blocking::run(move || snapshot(&profile))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+            );
+            let draft = profile.workspace.as_ref().unwrap().join("note.txt");
+            fs::write(&draft, "reviewed").unwrap();
+            let registry = ToolRegistry::bind(Vec::new()).unwrap();
+            let mut run = registry.for_run();
+            for tool in tools(profile) {
+                run.add_builtin(tool);
+            }
+
+            let pending = run
+                .prepare(PUBLISH_TOOL, json!({"name":"note.txt"}))
+                .await
+                .unwrap();
+            let result = run
+                .invoke(
+                    pending,
+                    |_, _, preview| async {
+                        assert!(preview.unwrap().contains("reviewed"));
+                        Err(ProviderError::RunCancelled)
+                    },
+                    || panic!("cancelled review must not dispatch"),
+                )
+                .await;
+            assert!(matches!(result, Err(ProviderError::RunCancelled)));
+            assert_eq!(fs::read_to_string(&source).unwrap(), "original");
+
+            let pending = run
+                .prepare(PUBLISH_TOOL, json!({"name":"note.txt"}))
+                .await
+                .unwrap();
+            let result = run
+                .invoke(
+                    pending,
+                    |_, _, preview| async {
+                        assert!(preview.unwrap().contains("reviewed"));
+                        fs::write(&source, "conflict").unwrap();
+                        Ok(())
+                    },
+                    || {},
+                )
+                .await;
+            assert!(
+                matches!(result, Err(ProviderError::Executor(ExecutorError::Rejected(reason))) if reason.contains("publication conflict"))
+            );
+            assert_eq!(fs::read_to_string(&source).unwrap(), "conflict");
+
+            fs::write(&source, "original").unwrap();
+            let pending = run
+                .prepare(PUBLISH_TOOL, json!({"name":"note.txt"}))
+                .await
+                .unwrap();
+            run.invoke(
+                pending,
+                |_, _, preview| async {
+                    assert!(preview.unwrap().contains("reviewed"));
+                    fs::write(&draft, "not reviewed").unwrap();
+                    Ok(())
+                },
+                || {},
+            )
+            .await
+            .unwrap();
+            assert_eq!(fs::read_to_string(&source).unwrap(), "reviewed");
+        }
     }
 
     #[path = "tree.rs"]

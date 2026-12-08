@@ -189,7 +189,7 @@ pub(super) fn tool(profile: Arc<SandboxProfile>) -> Option<Tool> {
         .expect("object schema")
         .remove("$schema");
     parameters["properties"]["name"]["enum"] = json!(names);
-    Some(Tool::with_preparation(
+    Some(Tool::with_blocking_preparation(
         ToolDefinition {
             name: APPLY_TOOL.into(),
             description: "Apply a configured edited directory back as one atomic change.".into(),
@@ -251,9 +251,12 @@ fn prepare(
         Box::new(move || {
             (
                 preview,
-                Box::pin(
-                    async move { apply(&profile, &name, &after).map_err(ProviderError::Executor) },
-                ),
+                Box::pin(async move {
+                    crate::blocking::run(move || apply(&profile, &name, &after))
+                        .await
+                        .map_err(|error| ProviderError::Executor(io::Error::other(error).into()))?
+                        .map_err(ProviderError::Executor)
+                }),
             )
         }),
     ))
