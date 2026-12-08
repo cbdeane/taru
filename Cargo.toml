@@ -27,3 +27,7 @@ tempfile = "3.27"
 
 [dev-dependencies]
 tokio = { version = "1", features = ["io-util", "macros", "net", "rt", "sync", "test-util", "time"] }
+
+[[bench]]
+name = "core"
+harness = false
