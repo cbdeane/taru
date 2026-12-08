@@ -311,6 +311,22 @@ Keep logical identifiers distinct even if each internally uses UUIDs. `AgentId` 
 
 The agent builder defaults to `ResponseMode::Streaming`. `.response_mode(ResponseMode::Buffered)` requests a whole provider response for endpoints that do not stream. The adapter translates either transport into the same internal model events. Providers that do not support buffered responses return an error rather than switching modes.
 
+Implemented structural collection limits (independent of `RunLimits` and
+token budgets): each normalized turn allows 16 MiB of aggregate UTF-8 text,
+call IDs, tool names and serialized JSON arguments, and 65,536 items
+(text deltas, tool calls and JSON value nodes). Each turn's batch of tool
+results separately allows 16 MiB of serialized JSON and 65,536 JSON value
+nodes. JSON value nesting is limited to 128 values along a path. The
+OpenAI adapter additionally limits response body consumption to 64 MiB,
+SSE data frames to 65,536 (including completion), individual SSE frames
+to 16 MiB, and buffered top-level output entries to 65,536. Summaries keep
+their separate 16 KiB text limit and share the normalized item limit.
+Collection overflow terminates with an error; no partial model turn is
+executed and no overflowing tool result is appended to conversation history.
+Previous tool side effects are not rolled back. These are local collection
+limits, not provider billing limits, exact process memory caps, or bounds on
+allocations inside custom providers and native tools.
+
 The initial request shape uses an ordered list of conversation items:
 
 ```rust

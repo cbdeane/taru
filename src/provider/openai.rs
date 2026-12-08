@@ -1,4 +1,6 @@
-use futures_util::stream;
+use super::account_event;
+use crate::collection::{CollectionBudget, MAX_ITEMS};
+use futures_util::{StreamExt, stream};
 use reqwest::header::{ACCEPT, CONTENT_TYPE};
 use serde::{Deserialize, Serialize};
 
@@ -9,6 +11,8 @@ use super::{
 use crate::error::ProviderError;
 
 mod sse;
+
+const MAX_BODY_BYTES: usize = 64 * 1024 * 1024;
 
 const API_URL: &str = "https://api.openai.com/v1/responses";
 
@@ -209,7 +213,12 @@ impl OpenAIResponse {
         }
 
         let mut events = Vec::new();
+        let mut budget = CollectionBudget::default();
+        let mut items = MAX_ITEMS;
         for output in self.output {
+            items = items
+                .checked_sub(1)
+                .ok_or(ProviderError::ResponseCollectionLimit)?;
             match output {
                 OpenAIOutput::Message { content } => {
                     for part in content {
@@ -217,10 +226,16 @@ impl OpenAIResponse {
                             OpenAIContent::OutputText { text } => text,
                             OpenAIContent::Refusal { refusal } => refusal,
                         };
-                        events.push(Ok(ModelEvent::TextDelta(text)));
+                        let event = ModelEvent::TextDelta(text);
+                        account_event(&mut budget, &event)?;
+                        events.push(Ok(event));
                     }
                 }
-                OpenAIOutput::FunctionCall(call) => events.push(Ok(call.into_event()?)),
+                OpenAIOutput::FunctionCall(call) => {
+                    let event = call.into_event()?;
+                    account_event(&mut budget, &event)?;
+                    events.push(Ok(event));
+                }
                 OpenAIOutput::Reasoning => {}
             }
         }
@@ -287,7 +302,20 @@ impl Provider for OpenAI {
                 }
                 Ok(sse::model_events(response.bytes_stream()))
             }
-            ResponseMode::Buffered => response.json::<OpenAIResponse>().await?.into_stream(),
+            ResponseMode::Buffered => {
+                let mut chunks = response.bytes_stream();
+                let mut body = Vec::new();
+                while let Some(chunk) = chunks.next().await {
+                    let chunk = chunk?;
+                    if chunk.len() > MAX_BODY_BYTES - body.len() {
+                        return Err(ProviderError::ResponseCollectionLimit);
+                    }
+                    body.extend_from_slice(&chunk);
+                }
+                serde_json::from_slice::<OpenAIResponse>(&body)
+                    .map_err(ProviderError::InvalidOpenAIBufferedResponse)?
+                    .into_stream()
+            }
         }
     }
 }
@@ -693,6 +721,26 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(reply.text(), "Hello, world!");
+    }
+
+    #[test]
+    fn buffered_response_checks_visible_item_limit_before_returning_stream() {
+        let response = |count| OpenAIResponse {
+            status: "completed".into(),
+            output: vec![OpenAIOutput::Message {
+                content: (0..count)
+                    .map(|_| OpenAIContent::OutputText {
+                        text: String::new(),
+                    })
+                    .collect(),
+            }],
+            completion: OpenAICompletion { usage: None },
+        };
+        assert!(response(MAX_ITEMS).into_stream().is_ok());
+        assert!(matches!(
+            response(MAX_ITEMS + 1).into_stream(),
+            Err(ProviderError::ResponseCollectionLimit)
+        ));
     }
 
     #[test]

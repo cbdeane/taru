@@ -6,7 +6,9 @@ use serde::Deserialize;
 use crate::error::ProviderError;
 use crate::provider::{ModelEvent, ModelStream};
 
-use super::{OpenAICompletion, OpenAIFunctionCall};
+use super::{MAX_BODY_BYTES, OpenAICompletion, OpenAIFunctionCall};
+use crate::collection::{CollectionBudget, MAX_ITEMS};
+use crate::provider::account_event;
 
 const MAX_EVENT_BYTES: usize = 16 * 1024 * 1024;
 
@@ -16,11 +18,17 @@ struct SseDecoder {
     data: String,
     skip_lf: bool,
     saw_first_line: bool,
+    total_bytes: usize,
+    frames: usize,
 }
 
 impl SseDecoder {
     fn next_data(&mut self, chunk: &mut Bytes) -> Result<Option<String>, ProviderError> {
         while chunk.has_remaining() {
+            if self.total_bytes == MAX_BODY_BYTES {
+                return Err(ProviderError::ResponseCollectionLimit);
+            }
+            self.total_bytes += 1;
             let byte = chunk.get_u8();
             if std::mem::take(&mut self.skip_lf) && byte == b'\n' {
                 continue;
@@ -54,6 +62,10 @@ impl SseDecoder {
         let mut event = None;
         if line.is_empty() {
             if self.data.pop().is_some() {
+                if self.frames == MAX_ITEMS {
+                    return Err(ProviderError::ResponseCollectionLimit);
+                }
+                self.frames += 1;
                 event = Some(std::mem::take(&mut self.data));
             }
         } else {
@@ -104,9 +116,14 @@ enum FinalOutputItem {
 pub(super) fn model_events(
     chunks: impl Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
 ) -> ModelStream {
-    let state = (Box::pin(chunks), Bytes::new(), SseDecoder::default());
+    let state = (
+        Box::pin(chunks),
+        Bytes::new(),
+        SseDecoder::default(),
+        CollectionBudget::default(),
+    );
     Box::pin(stream::try_unfold(Some(state), |state| async move {
-        let Some((mut chunks, mut chunk, mut decoder)) = state else {
+        let Some((mut chunks, mut chunk, mut decoder, mut budget)) = state else {
             return Ok(None);
         };
 
@@ -142,7 +159,8 @@ pub(super) fn model_events(
                     }
                     | OpenAIEvent::Other => continue,
                 };
-                return Ok(Some((event, Some((chunks, chunk, decoder)))));
+                account_event(&mut budget, &event)?;
+                return Ok(Some((event, Some((chunks, chunk, decoder, budget)))));
             }
             let Some(next_chunk) = chunks.next().await else {
                 return Err(ProviderError::IncompleteStream);
@@ -156,6 +174,31 @@ pub(super) fn model_events(
 mod tests {
     use super::*;
     use crate::provider::collect_response;
+
+    #[test]
+    fn decoder_checks_aggregate_wire_and_frame_limits() {
+        let mut decoder = SseDecoder {
+            total_bytes: MAX_BODY_BYTES - 1,
+            frames: MAX_ITEMS - 1,
+            ..Default::default()
+        };
+        assert!(decoder.next_data(&mut Bytes::from_static(b":")).is_ok());
+        assert!(matches!(
+            decoder.next_data(&mut Bytes::from_static(b"\n")),
+            Err(ProviderError::ResponseCollectionLimit)
+        ));
+        decoder.total_bytes = 0;
+        assert_eq!(
+            decoder
+                .next_data(&mut Bytes::from_static(b"\ndata: {}\n\n"))
+                .unwrap(),
+            Some("{}".into())
+        );
+        assert!(matches!(
+            decoder.next_data(&mut Bytes::from_static(b"data: {}\n\n")),
+            Err(ProviderError::ResponseCollectionLimit)
+        ));
+    }
 
     #[tokio::test]
     async fn parses_events_across_every_chunk_boundary() {

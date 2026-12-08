@@ -3,6 +3,7 @@ use std::future::Future;
 use futures_util::StreamExt;
 use futures_util::future::BoxFuture;
 
+use crate::collection::CollectionBudget;
 use crate::error::ProviderError;
 
 mod openai;
@@ -95,10 +96,35 @@ pub(crate) struct ModelTurn {
     pub(crate) usage: Option<ModelUsage>,
 }
 
+pub(crate) fn account_event(
+    budget: &mut CollectionBudget,
+    event: &ModelEvent,
+) -> Result<(), ProviderError> {
+    fn charge(budget: &mut CollectionBudget, event: &ModelEvent) -> Result<(), ()> {
+        match event {
+            ModelEvent::TextDelta(delta) => {
+                budget.item()?;
+                budget.bytes(delta.len())
+            }
+            ModelEvent::ToolCall(call) => {
+                budget.item()?;
+                budget.bytes(call.call_id.len())?;
+                budget.bytes(call.name.len())?;
+                budget.value(&call.arguments)
+            }
+            _ => Ok(()),
+        }
+    }
+    charge(budget, event).map_err(|_| ProviderError::ResponseCollectionLimit)
+}
+
 pub(crate) async fn collect_turn(mut events: ModelStream) -> Result<ModelTurn, ProviderError> {
     let mut turn = ModelTurn::default();
+    let mut budget = CollectionBudget::default();
     while let Some(event) = events.next().await {
-        match event? {
+        let event = event?;
+        account_event(&mut budget, &event)?;
+        match event {
             ModelEvent::TextDelta(delta) => turn.text.push_str(&delta),
             ModelEvent::ToolCall(call) => turn.tool_calls.push(call),
             ModelEvent::Completed => return Ok(turn),
@@ -188,6 +214,54 @@ mod tests {
         assert!(matches!(
             collect_response(Box::pin(events)).await,
             Err(ProviderError::IncompleteStream)
+        ));
+    }
+
+    #[tokio::test]
+    async fn text_collection_accepts_exact_byte_limit() {
+        use crate::collection::MAX_BYTES;
+        let events = stream::iter([
+            Ok(ModelEvent::TextDelta("a".repeat(MAX_BYTES - 2))),
+            Ok(ModelEvent::TextDelta("é".into())),
+            Ok(ModelEvent::Completed),
+        ]);
+        assert_eq!(
+            collect_response(Box::pin(events))
+                .await
+                .unwrap()
+                .text()
+                .len(),
+            MAX_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn collection_stops_at_item_limit() {
+        use crate::collection::MAX_ITEMS;
+        let events =
+            stream::iter((0..=MAX_ITEMS).map(|_| Ok(ModelEvent::TextDelta(String::new())))).chain(
+                stream::once(async { panic!("collector must stop on overflow") }),
+            );
+        assert!(matches!(
+            collect_response(Box::pin(events)).await,
+            Err(ProviderError::ResponseCollectionLimit)
+        ));
+    }
+
+    #[tokio::test]
+    async fn combined_text_and_call_bytes_are_bounded() {
+        use crate::collection::MAX_BYTES;
+        let events = stream::iter([
+            Ok(ModelEvent::TextDelta("a".repeat(MAX_BYTES))),
+            Ok(ModelEvent::ToolCall(ModelToolCall {
+                call_id: "id".into(),
+                name: "tool".into(),
+                arguments: json!({}),
+            })),
+        ]);
+        assert!(matches!(
+            collect_turn(Box::pin(events)).await,
+            Err(ProviderError::ResponseCollectionLimit)
         ));
     }
 }

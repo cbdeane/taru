@@ -289,12 +289,17 @@ impl Summarizer {
                 .open_stream(request, self.response_mode)
                 .await?;
             let mut text = String::new();
+            let mut budget = crate::collection::CollectionBudget::default();
             while let Some(event) = events.next().await {
-                let usage = match event? {
+                let event = event?;
+                let usage = match event {
                     ModelEvent::TextDelta(delta) => {
                         if delta.len() > MAX_SUMMARY_BYTES - text.len() {
                             return Err(ProviderError::SummaryTooLarge);
                         }
+                        budget
+                            .item()
+                            .map_err(|_| ProviderError::ResponseCollectionLimit)?;
                         text.push_str(&delta);
                         continue;
                     }
