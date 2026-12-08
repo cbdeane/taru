@@ -242,6 +242,9 @@ pub enum ProviderError {
     #[error("Tool outputs exceed a structural collection limit")]
     ToolOutputCollectionLimit,
 
+    #[error("Retained conversation exceeds its structural history budget")]
+    RetainedHistoryLimit,
+
     #[error("Model stream ended before completion")]
     IncompleteStream,
 

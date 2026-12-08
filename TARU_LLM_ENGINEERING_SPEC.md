@@ -327,6 +327,21 @@ Previous tool side effects are not rolled back. These are local collection
 limits, not provider billing limits, exact process memory caps, or bounds on
 allocations inside custom providers and native tools.
 
+Implemented cumulative retained-history limits: the canonical conversation
+allows 64 MiB of UTF-8 text, tool names, call IDs (including the result and
+run-wide duplicate-ID index copies), and encoded JSON arguments and outputs.
+It allows 262,144 items (conversation entries, ID index entries and JSON value
+nodes). The initial user message is checked before copying it into a run.
+Retained assistant text and all call/result envelopes and arguments are
+charged before invoking a batch; results are charged as they arrive.
+Overflow returns `RetainedHistoryLimit`, failing admission or the active
+run respectively; no overflowing result or partial batch reaches a subsequent
+model request, and previous side effects are not undone. Final response text
+and the separate rolling summary retain their existing collection limits.
+This budget is independent of operational `RunLimits` and provider token
+estimates; it is not a bound on transient clones, arbitrary provider or tool
+allocations, or exact process memory.
+
 The initial request shape uses an ordered list of conversation items:
 
 ```rust
@@ -537,7 +552,7 @@ summarization configured uses local token-budget trimming instead.
 
 ### 6.2 Context compaction
 
-**Implemented first slice:** `.compaction(Compaction::TokenThreshold { max_input_tokens })` opts an agent into input-budget compaction; `Compaction::None` is the default. Taru estimates the next request with instructions and the currently exposed tool schemas included. If the estimate is above the threshold, Taru removes the oldest complete model/tool turns from that request, keeping the original user message and the latest turn. The in-run history stays intact. If the required context still exceeds the budget, Taru returns `ContextBudgetExceeded` before sending that request. Adapters can override the default byte-based heuristic with a model-specific estimate; the budget is not a guaranteed provider context limit.
+**Implemented first slice:** `.compaction(Compaction::TokenThreshold { max_input_tokens })` opts an agent into input-budget compaction; `Compaction::None` is the default. Taru estimates the next request with instructions and the currently exposed tool schemas included. If the estimate is above the threshold, Taru removes the oldest complete model/tool turns from that request, keeping the original user message and the latest turn. The in-run history stays intact, subject to the separate cumulative retained-history limit (§5.1); compaction does not reset that budget. If the required context still exceeds the budget, Taru returns `ContextBudgetExceeded` before sending that request. Adapters can override the default byte-based heuristic with a model-specific estimate; the budget is not a guaranteed provider context limit.
 
 `Compaction::SlidingWindow { retain_recent, max_input_tokens }` keeps the original user message and at most that many recent complete model/tool turns. It then applies the same estimated input budget as `TokenThreshold`, trimming further if necessary. The window must allow at least one turn so the model receives the results it just requested. Both settings are chosen per agent; the default `Compaction::None` imposes no Taru context budget. If the required context still does not fit, the budget error stops the next model request and does not undo tools already executed.
 

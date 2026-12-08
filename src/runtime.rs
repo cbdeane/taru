@@ -22,9 +22,11 @@ use crate::{
 };
 
 mod events;
+mod history;
 
 use events::EVENT_CAPACITY;
 pub use events::{AgentEvent, RunEventSubscription, RunEventsLagged};
+use history::HistoryBudget;
 
 const MAX_MODEL_TURNS: usize = 8;
 const MAX_TOOL_CALLS: usize = 32;
@@ -267,6 +269,8 @@ impl AgentRuntime {
         input: &str,
         session: Option<ApprovalSession>,
     ) -> Result<RunHandle, ProviderError> {
+        // Check admission before copying potentially oversized caller input.
+        let history_budget = HistoryBudget::new(input)?;
         agent
             .config
             .tools
@@ -324,6 +328,7 @@ impl AgentRuntime {
                     &review,
                     sandbox.as_ref(),
                     limits,
+                    history_budget,
                 ))
                 .await
                 .unwrap_or(Err(ProviderError::RunCancelled));
@@ -367,6 +372,7 @@ impl AgentRuntime {
         review: &RunReview<'_>,
         executor: Option<&crate::Executor>,
         limits: RunLimits,
+        mut history_budget: HistoryBudget,
     ) -> Result<ModelResponse, ProviderError> {
         agent.tools.check_worker_readiness(executor).await?;
         if let Some(profile) = &agent.shell_profile
@@ -463,6 +469,7 @@ impl AgentRuntime {
 
             let turn_start = messages.len();
             if !turn.text.is_empty() {
+                history_budget.message(&turn.text)?;
                 messages.push(
                     Message {
                         role: Role::Assistant,
@@ -474,6 +481,7 @@ impl AgentRuntime {
             let mut invocations = Vec::with_capacity(turn.tool_calls.len());
             let first_call = messages.len();
             for call in turn.tool_calls {
+                history_budget.call(&call)?;
                 if call.call_id.trim().is_empty() || !call_ids.insert(call.call_id.clone()) {
                     return Err(ProviderError::InvalidToolCallId(call.call_id));
                 }
@@ -520,6 +528,7 @@ impl AgentRuntime {
                         output_budget
                             .value(&output)
                             .map_err(|_| ProviderError::ToolOutputCollectionLimit)?;
+                        history_budget.output(&output)?;
                         Ok(output)
                     });
                 if started {
@@ -983,6 +992,107 @@ mod tests {
             AgentRuntime::new().run(&agent, "Return collection").await,
             Err(ProviderError::ToolOutputCollectionLimit)
         ));
+    }
+
+    struct HistoryProvider {
+        turns: Arc<std::sync::atomic::AtomicUsize>,
+        compacted: bool,
+    }
+
+    impl Provider for HistoryProvider {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+            use std::sync::atomic::Ordering;
+            let turn = self.turns.fetch_add(1, Ordering::Relaxed);
+            let retained = if self.compacted { turn.min(1) } else { turn };
+            assert_eq!(request.messages.len(), 1 + retained * 4);
+            for (offset, group) in request.messages[1..].as_chunks::<4>().0.iter().enumerate() {
+                let previous = turn - retained + offset;
+                for index in 0..2 {
+                    let expected = format!("{previous}-{index}");
+                    assert!(
+                        matches!(&group[index], ConversationItem::ToolCall { call_id, .. } if call_id == &expected)
+                    );
+                    assert!(
+                        matches!(&group[index + 2], ConversationItem::ToolResult { call_id, output } if call_id == &expected && output.as_array().unwrap().len() == 10_000)
+                    );
+                }
+            }
+            Ok(Box::pin(stream::iter([
+                Ok(ModelEvent::ToolCall(ModelToolCall {
+                    call_id: format!("{turn}-0"),
+                    name: "collection_output".into(),
+                    arguments: json!({"count": 10_000}),
+                })),
+                Ok(ModelEvent::ToolCall(ModelToolCall {
+                    call_id: format!("{turn}-1"),
+                    name: "collection_output".into(),
+                    arguments: json!({"count": 10_000}),
+                })),
+                Ok(ModelEvent::Completed),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn retained_history_is_bounded_even_when_compaction_keeps_requests_small() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        for compacted in [false, true] {
+            let turns = Arc::new(AtomicUsize::new(0));
+            let agent = Agent::builder()
+                .provider(HistoryProvider {
+                    turns: turns.clone(),
+                    compacted,
+                })
+                .model("test-model")
+                .compaction(if compacted {
+                    crate::Compaction::SlidingWindow {
+                        retain_recent: 1,
+                        max_input_tokens: usize::MAX,
+                    }
+                } else {
+                    crate::Compaction::None
+                })
+                .tool(collection_output::tool(), ToolDiscovery::Eager)
+                .build()
+                .unwrap();
+            let runtime = AgentRuntime::new().with_run_limits(RunLimits {
+                max_model_turns: NonZeroUsize::new(100).unwrap(),
+                max_tool_calls: 200,
+                ..RunLimits::default()
+            });
+            let run = runtime.start(&agent, "Start").await.unwrap();
+            let mut status = run.subscribe_status();
+            let mut events = run.subscribe_events();
+            assert!(matches!(
+                run.result().await,
+                Err(ProviderError::RetainedHistoryLimit)
+            ));
+            assert_eq!(status.current(), RunStatus::Failed);
+            // The fourteenth batch exceeds the cumulative node budget; no partial
+            // call/result group is ever sent in a fifteenth request.
+            assert_eq!(turns.load(Ordering::Relaxed), 14);
+            // The accepted output from a previous turn remains valid, but the
+            // overflowing invocation fails and its sibling is never started.
+            let mut tail = Vec::new();
+            loop {
+                match events.recv().await {
+                    Ok(Some(event)) => tail.push(event),
+                    Ok(None) => break,
+                    Err(_) => continue,
+                }
+            }
+            assert!(tail.ends_with(&[
+                AgentEvent::ToolStarted { turn: 14, call: 1 },
+                AgentEvent::ToolFinished {
+                    turn: 14,
+                    call: 1,
+                    succeeded: false
+                },
+                AgentEvent::RunFinished {
+                    status: RunStatus::Failed
+                },
+            ]));
+        }
     }
 
     struct RepeatingProvider;
