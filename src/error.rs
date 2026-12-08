@@ -227,11 +227,20 @@ pub enum ProviderError {
     #[error("Invalid JSON in an OpenAI SSE event")]
     InvalidOpenAIStreamEvent(#[source] serde_json::Error),
 
+    #[error("Invalid JSON in an OpenAI buffered response")]
+    InvalidOpenAIBufferedResponse(#[source] serde_json::Error),
+
     #[error("OpenAI reported an error in the response stream")]
     OpenAIStreamError,
 
     #[error("OpenAI response did not complete (status: {status})")]
     OpenAIResponseNotCompleted { status: String },
+
+    #[error("Provider response exceeds a structural collection limit")]
+    ResponseCollectionLimit,
+
+    #[error("Tool outputs exceed a structural collection limit")]
+    ToolOutputCollectionLimit,
 
     #[error("Model stream ended before completion")]
     IncompleteStream,

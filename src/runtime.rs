@@ -12,6 +12,7 @@ use uuid::Uuid;
 
 use crate::agent::AgentConfig;
 use crate::approval::{ActionStamp, ApprovalHandler};
+use crate::collection::CollectionBudget;
 use crate::compaction::RunCompaction;
 use crate::error::ProviderError;
 use crate::provider::{ConversationItem, Message, ModelRequest, ModelResponse, Role, collect_turn};
@@ -485,6 +486,7 @@ impl AgentRuntime {
                 });
                 invocations.push(invoke);
             }
+            let mut output_budget = CollectionBudget::default();
             for (index, invoke) in invocations.into_iter().enumerate() {
                 if review.cancellation.is_cancelled() {
                     return Err(ProviderError::RunCancelled);
@@ -513,7 +515,13 @@ impl AgentRuntime {
                             });
                         },
                     )
-                    .await;
+                    .await
+                    .and_then(|output| {
+                        output_budget
+                            .value(&output)
+                            .map_err(|_| ProviderError::ToolOutputCollectionLimit)?;
+                        Ok(output)
+                    });
                 if started {
                     review.run.emit(AgentEvent::ToolFinished {
                         turn: turn_number,
@@ -940,6 +948,41 @@ mod tests {
     #[tool(description = "Echo one integer")]
     async fn echo_number(value: i64) -> Result<i64, &'static str> {
         Ok(value)
+    }
+
+    #[tool(description = "Return a collection of numbers")]
+    async fn collection_output(count: usize) -> Result<Vec<u8>, &'static str> {
+        Ok(vec![1; count])
+    }
+
+    struct CollectionProvider;
+
+    impl Provider for CollectionProvider {
+        async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+            assert_eq!(request.messages.len(), 1);
+            Ok(Box::pin(stream::iter([
+                Ok(ModelEvent::ToolCall(ModelToolCall {
+                    call_id: "first".into(),
+                    name: "collection_output".into(),
+                    arguments: json!({"count": crate::collection::MAX_ITEMS}),
+                })),
+                Ok(ModelEvent::Completed),
+            ])))
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_tool_collection_ends_run_before_continuation() {
+        let agent = Agent::builder()
+            .provider(CollectionProvider)
+            .model("test-model")
+            .tool(collection_output::tool(), ToolDiscovery::Eager)
+            .build()
+            .unwrap();
+        assert!(matches!(
+            AgentRuntime::new().run(&agent, "Return collection").await,
+            Err(ProviderError::ToolOutputCollectionLimit)
+        ));
     }
 
     struct RepeatingProvider;

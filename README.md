@@ -60,6 +60,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 The macro derives the model-facing argument schema from the Rust signature.
 The original function remains callable from ordinary Rust code.
 
+Provider turns and each batch of tool results have fixed local collection
+limits, separate from configurable run limits and token budgets: 16 MiB of
+content, 65,536 structural items, and JSON nesting of at most 128 values.
+Overflow fails the run rather than returning partial results or continuing
+with truncated data. These limits do not sandbox native tool code or cap its
+own allocations.
+
 ## Design
 
 - **Agents** are reusable definitions; `AgentRuntime` owns execution,
