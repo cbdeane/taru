@@ -153,6 +153,34 @@ async fn sqlite_preserves_portable_episodes_across_reopen() {
     recall(store).await;
 }
 
+#[tokio::test]
+async fn sqlite_search_preserves_ascii_substrings_and_second_resolution_order() {
+    let store = SqliteMemory::open(":memory:").await.unwrap();
+    for (id, millis) in [("z", 900), ("b", 1), ("a", 999), ("new", 1000)] {
+        store
+            .record(Episode {
+                id: id.into(),
+                recorded_at: OffsetDateTime::UNIX_EPOCH + time::Duration::milliseconds(millis),
+                content: "MiGration CAFÉ 100%_done".into(),
+                ..episode()
+            })
+            .await
+            .unwrap();
+    }
+    let results = store.search("GRAT CAFÉ %_", 3).await.unwrap();
+    assert_eq!(
+        results
+            .iter()
+            .map(|item| item.id.as_str())
+            .collect::<Vec<_>>(),
+        ["new", "a", "b"]
+    );
+    assert!(store.search("café", 5).await.unwrap().is_empty());
+    assert!(store.search("grat absent", 5).await.unwrap().is_empty());
+    assert!(store.search(" \n", 5).await.unwrap().is_empty());
+    assert!(store.search("grat", 0).await.unwrap().is_empty());
+}
+
 struct RecordingProvider;
 
 impl Provider for RecordingProvider {

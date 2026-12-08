@@ -122,11 +122,37 @@ impl CuratedStore for MarkdownMemory {
                  WHERE heading IS NOT NULL ORDER BY id",
                 )?;
                 let mut records = Vec::new();
-                for record in statement.query_map([], read_record)? {
-                    let record = record?;
-                    let text = format!("{}\n{}", record.heading, record.content).to_lowercase();
-                    if terms.iter().all(|term| text.contains(term)) {
-                        records.push(record);
+                let mut text = String::new();
+                let mut rows = statement.query([])?;
+                while let Some(row) = rows.next()? {
+                    // Validate every scanned record, but only copy its fields
+                    // into owned strings when the caller will receive it.
+                    let id = text_column(row, 0)?;
+                    let revision = row.get(1)?;
+                    let heading = text_column(row, 2)?;
+                    let content = text_column(row, 3)?;
+                    let source = text_column(row, 4)?;
+                    text.clear();
+                    text.push_str(heading);
+                    text.push('\n');
+                    text.push_str(content);
+                    let matches = if text.is_ascii() {
+                        text.make_ascii_lowercase();
+                        terms.iter().all(|term| text.contains(term))
+                    } else {
+                        // Unicode lowercasing is contextual (e.g. Greek final sigma).
+                        // Preserve the original whole-string lowercase operation.
+                        let lower = text.to_lowercase();
+                        terms.iter().all(|term| lower.contains(term))
+                    };
+                    if matches {
+                        records.push(CuratedRecord {
+                            id: id.into(),
+                            revision,
+                            heading: heading.into(),
+                            content: content.into(),
+                            source: source.into(),
+                        });
                         if records.len() == limit {
                             break;
                         }
@@ -143,6 +169,25 @@ impl CuratedStore for MarkdownMemory {
             .with_connection(move |connection| Ok(lookup(connection, &id)?))
             .await?)
     }
+}
+
+fn text_column<'row>(row: &'row rusqlite::Row<'_>, index: usize) -> rusqlite::Result<&'row str> {
+    use rusqlite::types::FromSqlError;
+
+    let value = row.get_ref(index)?;
+    value.as_str().map_err(|error| match error {
+        FromSqlError::InvalidType => rusqlite::Error::InvalidColumnType(
+            index,
+            row.as_ref().column_name(index).unwrap_or_default().into(),
+            value.data_type(),
+        ),
+        FromSqlError::Other(error) => {
+            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), error)
+        }
+        error => {
+            rusqlite::Error::FromSqlConversionFailure(index, value.data_type(), Box::new(error))
+        }
+    })
 }
 
 fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CuratedRecord> {
