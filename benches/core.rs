@@ -46,8 +46,8 @@ use taru::provider::{
     ConversationItem, ModelEvent, ModelRequest, ModelStream, ModelToolCall, Provider,
 };
 use taru::{
-    Agent, AgentRuntime, Compaction, Episode, EpisodicStore, RunLimits, SqliteMemory, ToolCatalog,
-    ToolDiscovery, ToolSet,
+    Agent, AgentRuntime, Compaction, CuratedLookup, CuratedStore, Episode, EpisodicStore,
+    MarkdownMemory, RunLimits, SqliteMemory, ToolCatalog, ToolDiscovery, ToolSet,
 };
 
 #[taru::tool(description = "Add one to a number")]
@@ -290,6 +290,59 @@ async fn sqlite() {
             assert_eq!(results[0].id, "episode-00000000");
         })
         .await;
+        let rare = format!("{:08}", size - 1);
+        for (label, query, expected) in [("rare", rare.as_str(), 1), ("miss", "absent", 0)] {
+            measure(&format!("sqlite_{label}_{size}"), 51, 1, || async {
+                assert_eq!(store.search(query, 10).await.unwrap().len(), expected);
+            })
+            .await;
+        }
+        measure(&format!("sqlite_concurrent_{size}"), 51, 8, || async {
+            join_all((0..8).map(|_| async {
+                assert_eq!(
+                    store.search("migration complete", 10).await.unwrap().len(),
+                    10
+                );
+            }))
+            .await;
+        })
+        .await;
+        let curated = MarkdownMemory::open(&db.0).await.unwrap();
+        let markdown: String = (0..size)
+            .map(|id| format!("## Local fixture {{#note-{id:08} revision=1}}\nMigration complete record {id:08}\n\n"))
+            .collect();
+        curated
+            .import_markdown("fixture.md", markdown)
+            .await
+            .unwrap();
+        for (label, query, expected) in [
+            ("search", "migration complete", 10),
+            ("rare", rare.as_str(), 1),
+            ("miss", "absent", 0),
+        ] {
+            measure(&format!("curated_{label}_{size}"), 51, 1, || async {
+                let hits = curated.search(query, 10).await.unwrap();
+                assert_eq!(hits.len(), expected);
+                if expected == 10 {
+                    assert_eq!(hits[0].id, "note-00000000");
+                }
+            })
+            .await;
+        }
+        measure(&format!("curated_lookup_{size}"), 51, 1, || async {
+            assert!(matches!(
+                curated.lookup("note-00000000").await.unwrap(),
+                CuratedLookup::Current { .. }
+            ));
+        })
+        .await;
+        measure(&format!("curated_concurrent_{size}"), 51, 8, || async {
+            join_all((0..8).map(|_| async {
+                assert_eq!(curated.search(&rare, 10).await.unwrap().len(), 1);
+            }))
+            .await;
+        })
+        .await;
         let mut id = size;
         measure(&format!("sqlite_insert_{size}"), 51, 1, || {
             let item = episode(id);
@@ -346,6 +399,10 @@ async fn sandbox(runtime_samples: usize) {
 #[tokio::main(flavor = "current_thread")]
 async fn main() {
     println!("workload,samples,units_per_sample,median_us,p95_us,units_per_second_at_median");
+    if std::env::var_os("TARU_BENCH_MEMORY").is_some() {
+        sqlite().await;
+        return;
+    }
     let runtime = AgentRuntime::new().with_run_limits(RunLimits {
         max_model_turns: NonZeroUsize::new(257).unwrap(),
         max_tool_calls: 256,

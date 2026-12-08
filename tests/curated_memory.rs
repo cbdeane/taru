@@ -103,6 +103,41 @@ async fn revisions_and_tombstones_survive_partial_imports_and_reopen() {
     assert_eq!(store.search("release", 5).await.unwrap()[0].revision, 4);
 }
 
+#[tokio::test]
+async fn curated_search_preserves_unicode_substrings_and_id_order() {
+    let store = MarkdownMemory::open(":memory:").await.unwrap();
+    store
+        .import_markdown(
+            "source-only",
+            "\
+## Migration CAFÉ {#z revision=1}
+Greek ΟΣ and 100%_done.
+
+## Migration CAFÉ {#a revision=1}
+Greek ΟΣ and 100%_done.
+
+## Migration {#b revision=1}
+ASCII only 100%_done.
+",
+        )
+        .await
+        .unwrap();
+    let hits = store.search("GRAT café ος %_", 2).await.unwrap();
+    assert_eq!(
+        hits.iter()
+            .map(|record| record.id.as_str())
+            .collect::<Vec<_>>(),
+        ["a", "z"]
+    );
+    assert_eq!(store.search("GRAT", 1).await.unwrap()[0].id, "a");
+    assert_eq!(store.search("ASCII %_", 5).await.unwrap()[0].id, "b");
+    assert!(store.search("source-only", 5).await.unwrap().is_empty());
+    assert!(store.search(" \n", 5).await.unwrap().is_empty());
+    assert!(store.search("grat", 0).await.unwrap().is_empty());
+    store.withdraw("a", 2).await.unwrap();
+    assert_eq!(store.search("café", 5).await.unwrap()[0].id, "z");
+}
+
 struct ReadCurated;
 
 impl Provider for ReadCurated {

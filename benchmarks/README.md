@@ -36,6 +36,11 @@ outside the timed batches. No profiling or optimization is performed.
 | history_N | One run with N serial typed calls and N+1 provider turns; each full request contains all earlier call and result pairs; default no compaction | Tool call |
 | concurrent_N | N fresh runs submitted together with `join_all` against the same runtime and reusable agent | Run |
 | sqlite_search_N | Search seeded on-disk episodic store with N rows, two terms matching all rows, limit 10 | Search |
+| sqlite_rare_N / sqlite_miss_N | Search the same store for the final fixture's unique numeric token / absent token, limit 10 | Search |
+| sqlite_concurrent_N | Eight simultaneous broad searches on the same episodic connection | Search |
+| curated_search_N / curated_rare_N / curated_miss_N | Search N Markdown-authored records, with the same broad / rare / absent queries, limit 10 | Search |
+| curated_lookup_N | Exact lookup of the first current curated record | Lookup |
+| curated_concurrent_N | Eight simultaneous rare searches on the same curated connection | Search |
 | sqlite_insert_N | Append one episode to the seeded store, after search; size grows by 54 (3 warmups and 51 measured inserts) | Insert |
 | sandbox_startup | Fresh run executing `printf done` in a bundled workspace sandbox and checking exit status and stdout | Run |
 
@@ -258,3 +263,99 @@ order. The public `ModelRequest` owns `Vec<ToolDefinition>` containing owned
 schemas. A shared schema/provider request representation would change public
 ownership contracts; no such API change is made. Binding cost, peak/retained
 memory, schema-heavy fixtures, and remote provider cost were not measured.
+
+## SQLite memory comparison (issue #9)
+
+```sh
+TARU_BENCH_MEMORY=1 cargo bench --locked --offline --bench core > latency.csv
+```
+
+Both stores are seeded with 100, 1,000 and 10,000 short records through
+their ordinary app-side APIs. All episodes share the same recording second;
+the stable IDs are ascending. The curated records are imported in one Markdown
+document, with revision 1, matching text in the body, and distinct stable IDs.
+Each query batch uses 51 measured samples and three warmups. The concurrent
+rows submit eight futures together via `join_all` on a shared handle, so
+their batch times include async admission, blocking handoff, serialized
+database work and the wait for the last result. Throughput is for all eight
+searches, not eight independent connections. Seeding, opening, and Markdown
+import are not timed; the existing episodic insert row includes the normal
+durable single-row write. No cache, journal, or SQLite durability settings
+are changed.
+
+Measured on 2026-12-08 on the NixOS / Ryzen AI 5 340 / powersave host and
+Rust 1.99.0 toolchain described above. Baseline source: `8d2bc56`, with
+the expanded benchmark harness. Trial and final binaries use the same
+harness and locked default release profile.
+
+- [Before](memory-before-2026-12-08.csv), [repeat](memory-before-repeat-2026-12-08.csv)
+- [Index trial](memory-index-trial-2026-12-08.csv), [repeat](memory-index-trial-repeat-2026-12-08.csv)
+- [Final](memory-after-2026-12-08.csv), [repeat](memory-after-repeat-2026-12-08.csv)
+- Separate allocation passes (`TARU_BENCH_ALLOCATIONS=1`), [before](memory-before-allocations-2026-12-08.csv),
+  [final](memory-after-allocations-2026-12-08.csv)
+
+Selected repeat-pass measurements at 10,000 records (median / p95 µs per
+batch, rounded; concurrent rows contain eight searches):
+
+| Workload | Before | Index trial | Final |
+|---|---:|---:|---:|
+| Episodic broad | 4,274 / 5,103 | 40 / 113 | 2,163 / 3,730 |
+| Episodic rare | 2,340 / 2,545 | 2,142 / 3,793 | 1,093 / 2,091 |
+| Episodic miss | 2,405 / 2,992 | 2,706 / 3,237 | 1,093 / 1,696 |
+| Episodic concurrent broad | 34,377 / 42,772 | 380 / 545 | 16,134 / 23,777 |
+| Episodic insert | 853 / 1,241 | 917 / 1,190 | 931 / 1,133 |
+| Curated broad | 32 / 80 | 28 / 38 | 22 / 28 |
+| Curated rare | 5,798 / 7,001 | 3,713 / 5,368 | 1,443 / 2,199 |
+| Curated miss | 5,908 / 6,479 | 3,648 / 4,488 | 1,377 / 2,031 |
+| Curated exact lookup | 16 / 21 | 17 / 21 | 9 / 11 |
+| Curated concurrent rare | 48,538 / 56,517 | 20,764 / 36,100 | 12,025 / 16,843 |
+
+The trial added an index on `taru_episodes(recorded_seconds DESC, id ASC)`.
+It enabled the broad ordered query to stop at ten matches instead of
+filtering and sorting across the full table. But selective queries still
+required scanning the complete index and fetching rows: the initial trial
+10,000-row rare and miss medians rose from 1,107 / 1,175 µs to
+2,852 / 3,417 µs. An ordinary B-tree cannot directly accelerate arbitrary
+substring matches. The trial also added a reusable ASCII scratch buffer
+to curated search but still allocated owned records for every scanned row.
+Without evidence that broad matching dominates real workloads, the
+episodic order index is not retained; it would impose additional storage,
+write maintenance, and index construction on existing databases. The final
+episodic implementation remains unchanged, and its timings demonstrate
+substantial host variation between passes rather than a speedup. FTS
+tokenization or SQLite's built-in ASCII-only `lower()` would not preserve
+the curated Unicode substring contract.
+
+Final curated search borrows and validates the SQLite text columns while
+scanning; only matching rows are copied into owned result records. One
+reusable buffer holds the heading and body, lowercased in place for ASCII.
+Non-ASCII uses the same whole-string Unicode lowercase operation as before,
+including contextual casing; it still allocates a lowercase copy. The scratch
+buffer retains its largest capacity until this search completes, not across
+searches. The final initial pass at 10,000 records
+also reduces curated rare, miss and concurrent medians from 2,693 /
+2,737 / 22,218 µs to 2,210 / 1,654 / 14,197 µs respectively, despite
+the unchanged episodic control running slower on that pass. Broad search
+already stops after ten matches and exact lookup already uses the primary
+key; no consistent improvement is claimed for these small tasks.
+
+The allocation-counting pass confirms the difference independently of
+wall-clock fluctuations. Across 51 rare searches of 1,000 records, Rust
+allocation requests fall from 408,204 to 561, and requested bytes from
+10,698,576 to 47,787. Across 51 eight-search rare batches, allocation
+requests fall from 3,265,683 to 4,539. These counts describe allocation
+traffic only, not peak memory or SQLite's native allocations. The allocation
+passes ran separately from the reported latency measurements and overlapped
+ordinary validation commands.
+
+Both APIs still serialize operations per opened connection using the
+existing async admission semaphore and blocking worker ownership; cancellation
+and the process-wide worker limit are untouched. Revision conflicts,
+tombstones, scoped handles and atomic writes are unchanged. These short,
+ASCII-heavy, warm-cache fixtures do not measure Unicode-heavy documents,
+large bodies, cold storage, write/read mixtures, separate connections,
+multi-process lock contention, long-running readers or migration time.
+The scan remains linear in the number of nonmatching records, and shared
+connection latency increases as searches queue. No connection pooling,
+WAL policy, denormalized search index or other architectural change is
+justified by these tests alone.
