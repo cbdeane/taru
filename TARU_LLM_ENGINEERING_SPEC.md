@@ -2003,6 +2003,51 @@ This slice replays text, function calls, and function results on continuation. I
 
 **Implemented follow-up:** The in-process tool approval gate (§7.10) is tested for approval, denial, expiry, cancellation, missing handlers, and argument validation before review.
 
+**Current operation lifecycle contract (in-process):**
+
+- `cancel(id)` acknowledges a request against an active run, not the completion
+  of cancellation. Completion can race with cancellation; the final run result
+  is authoritative for the local task. An already-cancelled token prevents
+  the execution future from being polled; subsequent polls favor completion
+  when both completion and cancellation are ready. The token is checked at
+  model-turn and invocation boundaries, and the run also races its execution
+  future against cancellation. It is cooperative, not preemptive: synchronous
+  preparation, preview, serialization or other code executing within a poll
+  cannot be interrupted by dropping the future. A dispatch racing with
+  cancellation can already have started. Dropping a waiter does not request
+  cancellation.
+- Before dispatch, a rejected, expired or cancelled approval prevents the
+  invocation. Pending inbox reviews are removed on cancellation and late
+  responses cannot resume them. Preparation and readiness checks may already
+  have run before approval; they are not evidence of tool execution.
+- On cancellation, the run drops the in-flight execution future; owned local
+  resources are dropped according to Rust ownership. No further calls or model
+  continuations are started after cancellation is observed. The active run
+  entry is removed and terminal status published as the task ends. This is
+  local cleanup only: the active-run limit does not count detached work.
+- A completed tool remains completed even if a later call, output collection,
+  context budget check, or model turn fails or is cancelled. No rollback is
+  attempted. `ToolFinished { succeeded: true }` means the result was accepted
+  locally; `succeeded: false` means invocation or output processing failed,
+  not that effects did not occur. An invocation begun without an observed
+  finish is potentially uncertain. Provider requests may likewise be accepted
+  or billed remotely after the local stream is dropped. Events are best-effort,
+  not a durable per-operation outcome ledger. A result-only caller cannot
+  infer which calls completed from `RunCancelled`.
+- `RunCancelled` / `Cancelled` describe local termination only. A blocking
+  worker (including SQLite operations and checkout snapshot creation), spawned
+  task or remote operation can continue after its waiter is dropped. The
+  sandbox child has kill-on-drop behavior, but run cancellation is not an
+  acknowledged join of that child or proof that its effects were undone.
+  Timeouts and transport failures may also leave effects uncertain.
+- Taru does not automatically retry an interrupted or failed tool invocation.
+  Tool authors and the application own external idempotency, cancellation
+  protocols and reconciliation. Future blocking-work admission and tracking
+  must distinguish local waiter cancellation from actual worker completion;
+  releasing a run slot is not proof that a worker slot is free. Future durable
+  outcomes need explicit uncertainty and reconciliation rather than inferring
+  commit or non-execution from run status or missing live events.
+
 ### Phase 5 — Context, compaction, memory, rules, Skills and MCP
 
 Build context budgeting and compaction before starting long-term memory. The other capabilities remain independent slices; preserve the original agent builder composition surface.
