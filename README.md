@@ -2,7 +2,7 @@
   <img src="images/taru-with-text.png" alt="Taru and Salli Sotka, the goldeneye mascot" width="420">
 </p>
 
-<h1 align="center">Build legends. Go deeper.</h1>
+<h1 align="center">Taru</h1>
 
 Taru is an early-stage, Rust-native framework for building agents with typed
 tools, reusable configuration, and explicit execution authority. Start with
@@ -138,15 +138,16 @@ the [engineering specification](TARU_LLM_ENGINEERING_SPEC.md) and
 
 <img src="images/taru-no-text.png" alt="Salli Sotka, a female goldeneye duck" width="180" align="right">
 
-*Taru* means a legend or mythical tale in Finnish. In the opening of the
-*Kalevala*, the goldeneye lays six golden eggs and one iron egg on Ilmatar's
-knee; their broken fragments form the world. A fitting inspiration for a
-framework that gives developers the foundations to build something new.
+*Taru* is Finnish for a legend, myth, or tale. Our mascot, **Salli Sotka**,
+is a female common goldeneye, a diving duck found throughout Finland.
 
-Our goldeneye is **Salli Sotka**. Her name evokes the Finnish *sallia*, to allow
-or permit. As a diving duck she also reflects Taru's approach to security:
-going beneath the userspace abstraction when genuine kernel enforcement is
-needed. Serious systems engineering deserves a little duck-shaped joy.
+In the *Kalevala*, Finland's national epic, a goldeneye lays six golden eggs
+and one iron egg on Ilmatar's knee. Their broken fragments form the world,
+symbolizing the foundations from which new systems can emerge.
+
+Salli takes her name from the Finnish word *sallia*, meaning to allow or
+permit. Just as the goldeneye dives beneath the water, Taru reaches beneath
+userspace into the Linux kernel to enforce execution boundaries.
 
 <br clear="all">
 
