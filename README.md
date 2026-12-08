@@ -173,6 +173,9 @@ verification belongs in an appropriate disposable Linux environment. See
 the [engineering specification](TARU_LLM_ENGINEERING_SPEC.md) and
 [host operator guide](host-tools/README.md) for those test paths.
 
+See the [core performance benchmarks](benchmarks/README.md) for offline
+reproduction commands, workload definitions, and baseline measurements.
+
 ## Meet Salli Sotka
 
 <img src="images/taru-no-text.png" alt="Salli Sotka, a female goldeneye duck" width="180" align="right">
