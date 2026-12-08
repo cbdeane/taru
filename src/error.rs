@@ -167,6 +167,8 @@ pub enum ProviderError {
     #[error("Starting an agent run requires a Tokio runtime")]
     RunRuntimeUnavailable(#[source] tokio::runtime::TryCurrentError),
 
+    /// Local execution was cancelled; external effects may have completed or
+    /// still be in progress. This is not evidence that retrying is safe.
     #[error("The agent run was cancelled")]
     RunCancelled,
 

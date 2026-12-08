@@ -351,6 +351,9 @@ impl AgentRuntime {
     ///
     /// Returns `false` if it is no longer active or belongs to another runtime.
     /// A `true` return is a request acknowledgment; `result()` reports the outcome.
+    /// Cancellation is cooperative: the runtime drops its execution future,
+    /// not necessarily the underlying operation. Completed effects are not
+    /// rolled back, and an interrupted operation may still have effects.
     pub fn cancel(&self, id: RunId) -> bool {
         let token = self
             .runs
@@ -642,6 +645,9 @@ mod approval_tests;
 
 #[cfg(test)]
 mod compaction_tests;
+
+#[cfg(test)]
+mod lifecycle_tests;
 
 #[cfg(test)]
 mod tests {

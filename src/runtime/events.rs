@@ -23,6 +23,9 @@ pub enum AgentEvent {
         turn: usize,
         call: usize,
     },
+    /// The invocation returned to the runtime. Success means its output was
+    /// accepted locally, not that external effects were transactionally committed.
+    /// Failure does not imply that no effects occurred.
     ToolFinished {
         turn: usize,
         call: usize,
@@ -49,8 +52,8 @@ impl RunEventSubscription {
     /// Receives the next event, or `None` once the run ends and the buffer drains.
     ///
     /// On lag, calling `recv` again resumes at the oldest available event.
-    /// An interrupted model turn or tool may not emit its own completion event;
-    /// use the terminal run status to distinguish cancellation from failure.
+    /// An interrupted model turn or tool may not emit its own completion event.
+    /// Terminal status describes local execution, not external effect outcomes.
     pub async fn recv(&mut self) -> Result<Option<AgentEvent>, RunEventsLagged> {
         let Some(receiver) = &mut self.receiver else {
             return Ok(None);

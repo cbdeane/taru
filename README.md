@@ -92,6 +92,27 @@ process memory cap or a durable history policy.
   authorization belongs at the resource boundary, and isolation requires an
   actual enforcing executor.
 
+## Cancellation and operation outcomes
+
+Dropping a run handle, a `run()` waiter after startup, or an observer does
+not cancel execution. Use `runtime.cancel(id)` to request cooperative
+cancellation, and await the run result to learn whether cancellation won.
+`ProviderError::RunCancelled` and `RunStatus::Cancelled` mean that Taru's
+local execution ended, not that external operations stopped.
+
+Cancellation while waiting for approval prevents invocation when observed
+before dispatch. Once invoked, a tool may have already caused effects,
+including when its future is dropped or returns an error. Earlier completed
+calls are not rolled back. Work started independently (such as a blocking
+worker, spawned task, or remote request) may finish after the run ends.
+Cancellation cannot preempt synchronous work in a running poll.
+
+Live tool events distinguish local dispatch and accepted output, not external
+commit: an observed start without a finish leaves the outcome uncertain, and
+even a failed finish does not prove absence of effects. Taru does not
+automatically retry uncertain operations. Tool authors and applications must
+own effect-specific cleanup, idempotency and reconciliation before any retry.
+
 ## Execution and security
 
 Normal native Rust tools run in the application process with its permissions.
