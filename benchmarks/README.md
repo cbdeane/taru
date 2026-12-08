@@ -114,3 +114,88 @@ harness; no runtime optimization changes. One local run, not a regression gate.
 
 Runtime measurements: [raw baseline CSV](baseline-2026-12-08.csv), including
 all workloads and the local bundled sandbox (no skipped rows).
+
+## Conversation processing comparison (issue #7)
+
+For a focused run of the history workloads, including local compaction:
+
+```sh
+TARU_BENCH_HISTORY=1 TARU_BENCH_ALLOCATIONS=1 \
+  cargo bench --locked --offline --bench core > latency.csv 2> allocation.log
+```
+
+`history_N` uses no compaction; `window_N` retains four recent complete
+turns with a 1,024-token estimated budget; `threshold_N` uses the same
+budget without a fixed window. All use the same integer tool, fixed call
+IDs, and ordinary runtime / default provider estimate. The script identifies
+its turn from the last tool result ID so each strategy completes the same
+number of calls even when earlier turns are removed. No network or inference
+is involved. The historical baseline above used history length instead of
+result ID to identify the turn, so use the new harness on both revisions for
+an apples-to-apples comparison.
+
+Allocation measurements are optional and run in a separate, untimed pass
+of the same number of batches after timing. The benchmark's global allocator
+wraps `System`, counting successful `alloc`, `alloc_zeroed` and `realloc`
+requests and the total requested bytes (including the full new size of each
+reallocation). Lines on stderr have the fields
+`allocations,workload,batches,requests,total_requested_bytes`. This is
+allocation traffic, not retained or peak memory; native library allocations
+outside Rust's global allocator are not measured. Timing has counting disabled
+but still includes the wrapper's relaxed flag check. For reproducibility,
+compare the same instrumented harness on both source revisions. The counts
+are process-wide; use the focused single-threaded history workloads rather
+than concurrent external work when interpreting them.
+
+The runtime still retains its full canonical conversation and charges the
+same cumulative structural limits. It now clones only the initially selected
+sliding-window or summary view, without cloning model instructions and tool
+schemas for temporary summary requests. Summary payload serialization retains
+its original encoding to preserve behavior with downstream Serde feature
+unification. The default
+estimator counts compact JSON bytes without allocating a temporary encoded
+string. The estimate and the sequence of estimates presented to custom
+providers remain unchanged. Token-threshold compaction still visits successive
+whole-turn suffixes because a custom estimator need not be additive or
+monotonic. No-compaction requests still need a full clone under the owned
+public `ModelRequest` interface. OpenAI's native function call/result fields
+still require JSON strings on the wire; no protocol changes were made.
+
+Recorded on 2026-12-08, on the same NixOS / Ryzen AI 5 340 / powersave
+host and Rust 1.99.0 toolchain described above, using the locked default
+release profile. The before binary was built from `7c74c49` plus the new
+benchmark harness only; the after binary used the runtime/compaction
+changes as well. Raw latency and allocation traffic for the initial pass:
+
+- [Before](conversation-before-2026-12-08.csv)
+- [After](conversation-after-2026-12-08.csv)
+
+The initial pass overlapped some compilation/validation and the tail of the
+before pass overlapped the start of the after pass. Treat those timings as
+exploratory; allocation counts remain meaningful for the isolated workload
+processes. A separate sequential timing-only pass provides a second sample
+of host variation.
+Raw repeat timing: [before](conversation-before-repeat-2026-12-08.csv),
+[after](conversation-after-repeat-2026-12-08.csv).
+
+Selected results (repeat-pass median/p95 in microseconds per entire run;
+allocation counts and requested bytes per run from the initial pass):
+
+| Workload | Median before → after | p95 before → after | Allocation requests before → after | Requested bytes before → after |
+|---|---:|---:|---:|---:|
+| history_256 | 9,022 → 9,688 | 10,587 → 11,737 | 174,017 → 174,017 | 28,475,635 → 28,475,635 |
+| window_256 | 10,011 → 569 | 10,811 → 655 | 178,356 → 14,627 | 28,595,077 → 2,285,491 |
+| threshold_256 | 410,401 → 117,186 | 438,240 → 131,584 | 8,777,240 → 174,017 | 128,937,067 → 28,475,635 |
+
+At 256 calls the window reduces allocation requests by 91.8%, requested
+bytes by 92.0%, and repeat median latency by 94.3%. The threshold reduces
+allocation requests by 98.0%, requested bytes by 77.9%, and repeat median
+latency by 71.4%. The first pass also showed improvements for both strategies
+(window median 10,188 → 735 µs; threshold 367,930 → 131,023 µs). The
+unchanged full-history control varies across passes without an allocation
+change; no latency improvement is claimed for it. The threshold remains
+expensive at long histories because it must repeatedly ask for estimates.
+These are small arithmetic tool payloads; summary and OpenAI serialization
+latency, large JSON payloads, peak memory, real tokenizer behavior, and
+remote provider latency were not independently benchmarked. Results are
+local observations, not guarantees or regression thresholds.

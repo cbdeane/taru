@@ -432,7 +432,7 @@ impl AgentRuntime {
             let mut request = ModelRequest {
                 model: agent.model.clone(),
                 instructions: instructions.clone(),
-                messages: messages.clone(),
+                messages: Vec::new(),
                 tools: tools.definitions(),
             };
             agent
@@ -440,6 +440,7 @@ impl AgentRuntime {
                 .apply(
                     agent.provider.as_ref(),
                     &mut request,
+                    &messages,
                     &completed_turn_lengths,
                     &mut compaction,
                 )
