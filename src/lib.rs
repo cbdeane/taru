@@ -2,6 +2,7 @@ extern crate self as taru;
 
 mod agent;
 mod approval;
+mod blocking;
 mod collection;
 mod compaction;
 pub mod error;

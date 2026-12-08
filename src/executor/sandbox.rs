@@ -185,7 +185,7 @@ impl Sandbox {
                 inputs,
             } => {
                 if !inputs.is_empty() {
-                    staging = tokio::task::spawn_blocking(move || {
+                    staging = crate::blocking::run(move || {
                         inputs
                             .into_iter()
                             .map(|input| -> io::Result<_> {

@@ -469,7 +469,7 @@ impl BundledExecutor {
         if let Some(cell) = self.run_profiles.get(name) {
             return cell
                 .get_or_try_init(|| async move {
-                    tokio::task::spawn_blocking(move || super::checkout::snapshot(&profile))
+                    crate::blocking::run(move || super::checkout::snapshot(&profile))
                         .await
                         .map_err(std::io::Error::other)?
                         .map(Arc::new)

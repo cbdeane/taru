@@ -112,6 +112,12 @@ impl ToolRegistry {
                     None => tool.definition.name.clone(),
                 };
                 match (&tool.implementation, &profile) {
+                    #[cfg(target_os = "linux")]
+                    (ToolImplementation::BlockingPreparation(_), _)
+                        if profile.is_some() || !options.requirements.is_empty() =>
+                    {
+                        return Err(AgentBuildError::NativeToolCannotBeConfined(path));
+                    }
                     (ToolImplementation::Native(_), _)
                         if profile.is_some() || !options.requirements.is_empty() =>
                     {
@@ -272,7 +278,7 @@ impl<'a> RunTools<'a> {
             .collect()
     }
 
-    pub(crate) fn prepare(
+    pub(crate) async fn prepare(
         &self,
         name: &str,
         arguments: Value,
@@ -308,6 +314,17 @@ impl<'a> RunTools<'a> {
         let (rule, preparation) = match &tool.implementation {
             ToolImplementation::Native(prepare) => {
                 let (rule, preparation) = prepare(name, arguments)?;
+                (rule, Preparation::Native(preparation))
+            }
+            #[cfg(target_os = "linux")]
+            ToolImplementation::BlockingPreparation(prepare) => {
+                let prepare = prepare.clone();
+                let name = name.to_owned();
+                let (rule, preparation) = crate::blocking::run(move || prepare(&name, arguments))
+                    .await
+                    .map_err(|error| {
+                        ProviderError::Executor(std::io::Error::other(error).into())
+                    })??;
                 (rule, Preparation::Native(preparation))
             }
             ToolImplementation::Executable(executable) => {

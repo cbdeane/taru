@@ -8,7 +8,7 @@ use super::{CuratedLookup, CuratedRecord, CuratedStore, MemoryError};
 
 /// Markdown-authored records with a durable, app-scoped SQLite index.
 #[derive(Clone)]
-pub struct MarkdownMemory(Arc<Mutex<Connection>>);
+pub struct MarkdownMemory(Arc<Mutex<Connection>>, Arc<tokio::sync::Semaphore>);
 
 #[derive(Debug, thiserror::Error)]
 pub enum MarkdownMemoryError {
@@ -31,7 +31,7 @@ pub enum MarkdownMemoryError {
 impl MarkdownMemory {
     pub async fn open(index: impl AsRef<Path>) -> Result<Self, MarkdownMemoryError> {
         let index = index.as_ref().to_owned();
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
             let connection = Connection::open(index)?;
             connection.execute_batch(
                 "CREATE TABLE IF NOT EXISTS taru_curated (
@@ -42,7 +42,10 @@ impl MarkdownMemory {
                     source TEXT
                 );",
             )?;
-            Ok(Self(Arc::new(Mutex::new(connection))))
+            Ok(Self(
+                Arc::new(Mutex::new(connection)),
+                Arc::new(tokio::sync::Semaphore::new(1)),
+            ))
         })
         .await?
     }
@@ -92,8 +95,13 @@ impl MarkdownMemory {
         &self,
         operation: impl FnOnce(&mut Connection) -> Result<T, MarkdownMemoryError> + Send + 'static,
     ) -> Result<T, MarkdownMemoryError> {
+        let permit = Arc::clone(&self.1)
+            .acquire_owned()
+            .await
+            .expect("connection semaphore never closes");
         let connection = Arc::clone(&self.0);
-        tokio::task::spawn_blocking(move || {
+        crate::blocking::run(move || {
+            let _permit = permit;
             let mut connection = connection.lock().map_err(|_| MarkdownMemoryError::Lock)?;
             operation(&mut connection)
         })
@@ -265,4 +273,44 @@ fn sections(source: &str, markdown: &str) -> Result<Vec<CuratedRecord>, Markdown
         records.push(record);
     }
     Ok(records)
+}
+
+#[cfg(test)]
+mod worker_tests {
+    use super::*;
+    use std::sync::mpsc;
+    use tokio::sync::oneshot;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn cancelled_waiter_does_not_release_connection_admission() {
+        let memory = MarkdownMemory::open(":memory:").await.unwrap();
+        let (entered, started) = oneshot::channel();
+        let (release, wait) = mpsc::channel();
+        let store = memory.clone();
+        let worker = tokio::spawn(async move {
+            store
+                .with_connection(move |connection| {
+                    entered.send(()).unwrap();
+                    wait.recv_timeout(std::time::Duration::from_secs(5))
+                        .unwrap();
+                    connection.execute(
+                        "INSERT INTO taru_curated (id, revision) VALUES ('test', 1)",
+                        [],
+                    )?;
+                    Ok(())
+                })
+                .await
+        });
+        started.await.unwrap();
+        worker.abort();
+        assert!(worker.await.unwrap_err().is_cancelled());
+        let mut lookup = Box::pin(memory.lookup("test"));
+        assert!(futures_util::poll!(&mut lookup).is_pending());
+        assert_eq!(memory.1.available_permits(), 0);
+        release.send(()).unwrap();
+        assert!(matches!(
+            lookup.await.unwrap(),
+            CuratedLookup::Withdrawn { revision: 1 }
+        ));
+    }
 }

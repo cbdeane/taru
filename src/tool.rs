@@ -99,6 +99,8 @@ pub struct Tool {
 #[derive(Clone)]
 pub(crate) enum ToolImplementation {
     Native(Arc<ToolPreparation>),
+    #[cfg(target_os = "linux")]
+    BlockingPreparation(Arc<ToolPreparation>),
     Executable(crate::executor::Executable),
 }
 
@@ -131,6 +133,20 @@ impl Tool {
                 })
             },
         )
+    }
+
+    #[cfg(target_os = "linux")]
+    pub(crate) fn with_blocking_preparation(
+        definition: ToolDefinition,
+        prepare: impl Fn(&str, Value) -> Result<(ApprovalRule, PrepareInvocation), ProviderError>
+        + Send
+        + Sync
+        + 'static,
+    ) -> Self {
+        Self {
+            definition,
+            implementation: ToolImplementation::BlockingPreparation(Arc::new(prepare)),
+        }
     }
 
     pub(crate) fn with_preparation(

@@ -2048,6 +2048,42 @@ This slice replays text, function calls, and function results on continuation. I
   outcomes need explicit uncertainty and reconciliation rather than inferring
   commit or non-execution from run status or missing live events.
 
+**Blocking-work boundary (issue #3).** The following inventory distinguishes
+scheduler work from the owner of a potentially detached operation:
+
+| Work | Execution and ownership |
+| --- | --- |
+| Checkout snapshot, subtree/file review preparation | Bounded blocking workers own the profile and read/copy/preview data. Batch preparation still completes before any invocation. |
+| File publication and subtree apply-back | One worker owns the approved snapshot, profile, source lock, conflict check, staging, sync, atomic replacement and staging cleanup. No await divides the locked transaction. |
+| Checkout HTTPS artifact | Async HTTP, bounded blocking temporary file creation, chunk writes and final no-clobber persist; each file worker owns the private checkout and file. Executable-tool HTTPS inputs are collected in a bounded in-memory buffer, then staged by a blocking worker. |
+| SQLite open, record, search, Markdown parsing/import, lookup and withdrawal | Blocking worker owns the connection and any transaction. Each opened connection has one async admission slot shared across its clones; callers do not occupy blocking threads waiting for its connection mutex. |
+| Sandbox child execution | Async wait and stream reads; the owning sandbox task keeps its existing execution slot through staging and child cleanup. |
+| Configuration, native callback and bounded local work | Prompt/rule/skill and executor builder filesystem checks are synchronous application configuration. Broker startup checks, small sandbox launch/status file operations, synchronous process spawn, JSON/schema work, synchronous callbacks, and short in-memory lock sections remain synchronous. |
+
+The internal process-wide blocking admission limit is four submitted workers
+(shared by the built-in operations above, independent of the active-run limit).
+Admission waits asynchronously and dropping a queued waiter prevents submission.
+Once submitted, the worker retains its slot until its operation returns or
+unwinds, including when the waiting run has been cancelled. The per-connection
+slot follows the same ownership rule. Cancellation after submission is still
+local termination only; a publication or storage transaction may complete
+without a local result. Neither slot is held across approval or network waits.
+The source lock and exact reviewed contents are preserved, not replaced by a
+lock spanning asynchronous approval. Controlled current-thread tests hold a
+worker explicitly, cancel its waiter, and observe another scheduler poll and
+pending admission before releasing the worker; these are responsiveness and
+ownership checks, not throughput benchmarks or filesystem latency claims.
+
+Remaining constraints: final Rust destructors (notably temporary checkout
+recursive removal and SQLite close) may run synchronously on the last owner's
+thread, including a scheduler thread. The admission limit bounds submitted
+operations, not application-owned waiting futures, retained checkout size or
+arbitrary application callbacks/native tools. A stalled filesystem or database
+can hold a worker indefinitely; no hard worker deadline or durable completion
+ledger is provided. Separate opens of the same database have separate connection
+slots; SQLite still arbitrates database-level contention. The limit is not a
+host-wide or multi-process scheduling policy.
+
 ### Phase 5 — Context, compaction, memory, rules, Skills and MCP
 
 Build context budgeting and compaction before starting long-term memory. The other capabilities remain independent slices; preserve the original agent builder composition surface.
