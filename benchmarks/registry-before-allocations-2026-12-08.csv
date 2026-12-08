@@ -1,0 +1,13 @@
+allocations,native_dispatch,101,7979,1783357
+allocations,catalog_eager_1,101,8080,1793861
+allocations,catalog_lazy_1,101,31209,4362190
+allocations,catalog_eager_10,101,41208,5950415
+allocations,catalog_lazy_10,101,31209,4362190
+allocations,catalog_eager_100,101,369054,47293957
+allocations,catalog_lazy_100,101,31209,4363907
+allocations,catalog_eager_1000,101,3642060,453851479
+allocations,catalog_lazy_1000,101,31209,4365624
+allocations,catalog_browse_1,101,32522,4443394
+allocations,catalog_browse_10,101,36158,4502479
+allocations,catalog_browse_100,101,72518,5112822
+allocations,catalog_browse_1000,101,436118,11386235

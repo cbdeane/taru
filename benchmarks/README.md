@@ -199,3 +199,62 @@ These are small arithmetic tool payloads; summary and OpenAI serialization
 latency, large JSON payloads, peak memory, real tokenizer behavior, and
 remote provider latency were not independently benchmarked. Results are
 local observations, not guarantees or regression thresholds.
+
+## Tool registry and discovery comparison (issue #8)
+
+```sh
+TARU_BENCH_CATALOG=1 TARU_BENCH_ALLOCATIONS=1 \
+  cargo bench --locked --offline --bench core > latency.csv 2> allocation.log
+```
+
+This focused mode retains the native dispatch and existing eager/lazy catalog
+workloads at 1, 10, 100 and 1,000 tools; it additionally runs `catalog_browse_N`,
+a fresh run listing the last set and searching for its tool by an uppercase
+path phrase (one result), without selecting or invoking any tool. Each browse
+run checks the returned path and that only discovery is exposed. Every row
+uses 101 samples, three warmups, and a separate 101-batch allocation pass.
+Agent binding remains outside the measured interval. The offline provider
+consumes owned requests but does not encode HTTP payloads.
+
+Measured on 2026-12-08 using the host and toolchain above, locked default
+release profile. Before source: `303d90b` with the updated harness only;
+after: the same harness with registry/discovery changes.
+
+Raw data (allocation rows exclude Cargo output; totals cover 101 runs):
+
+- [Before latency](registry-before-2026-12-08.csv), [allocations](registry-before-allocations-2026-12-08.csv)
+- [After latency](registry-after-2026-12-08.csv), [allocations](registry-after-allocations-2026-12-08.csv)
+- [Before repeat timing](registry-before-repeat-2026-12-08.csv), [after repeat timing](registry-after-repeat-2026-12-08.csv)
+
+Selected initial-pass results (microseconds per run; allocation requests
+per 101 runs):
+
+| Workload | Median before → after | p95 before → after | Allocation requests before → after |
+|---|---:|---:|---:|
+| native_dispatch | 4.448 → 4.839 | 4.970 → 5.580 | 7,979 → 7,979 |
+| catalog_eager_1 | 4.378 → 4.689 | 4.839 → 5.200 | 8,080 → 8,080 |
+| catalog_eager_1000 | 913.796 → 947.770 | 1,217.777 → 1,078.164 | 3,642,060 → 3,640,444 |
+| catalog_lazy_1 | 9.618 → 9.878 | 10.319 → 10.820 | 31,209 → 31,108 |
+| catalog_lazy_1000 | 29.576 → 10.450 | 45.595 → 11.101 | 31,209 → 31,108 |
+| catalog_browse_1 | 10.139 → 11.251 | 10.980 → 12.333 | 32,522 → 32,017 |
+| catalog_browse_1000 | 78.066 → 19.186 | 88.106 → 20.328 | 436,118 → 32,017 |
+
+At 1,000 tools, lazy selection median latency falls by approximately 65%
+and browse by 75% in the initial pass; the repeat pass shows 74% and 78%
+reductions respectively (32.832 → 8.456 µs and 81.193 → 18.044 µs).
+Browse allocation requests fall by 93% at 1,000 tools. Small workloads
+fluctuate, with some slower medians; a hash lookup can cost more than a
+short scan. Eager catalogs show no consistent latency improvement. These
+are local measurements on a shared, frequency-scaled development host, not
+statistically controlled regression thresholds.
+The changes trade additional binding-time index memory (name/path maps,
+ordered child indices, and lowercase descriptor copies) for faster exact
+lookup and allocation-free per-entry substring matching. Search still scans
+ordered descriptions/paths to preserve matching and pagination semantics.
+Exposure borrows the immutable eager index list and copies it only on first
+lazy selection; definitions iterate only exposed registrations in registration
+order. The public `ModelRequest` owns `Vec<ToolDefinition>` containing owned
+`String` and JSON `Value` fields, so each request still deep-clones its visible
+schemas. A shared schema/provider request representation would change public
+ownership contracts; no such API change is made. Binding cost, peak/retained
+memory, schema-heavy fixtures, and remote provider cost were not measured.
