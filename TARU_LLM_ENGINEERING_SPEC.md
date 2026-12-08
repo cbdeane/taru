@@ -2172,6 +2172,33 @@ The roadmap is **not permission to scaffold all future features now**. Build the
 
 ---
 
+## 14.1 Core engineering review — execution safety and ownership
+
+Read-only defensive review for GitHub issue #5, against baseline `22e4947`.
+The review examined SDK execution, host-service ownership, cleanup, publication,
+and unsafe Rust invariants. It did not establish memory unsafety or a reason
+to replace the existing architecture. It was a source review, not a new
+privileged integration run or a comprehensive security certification.
+
+| Priority | Finding | Recommended follow-up |
+|---|---|---|
+| P1 | Execution cleanup depends on the owning service and host supervision. | Keep restart reconciliation and fail-closed cleanup behavior; extend lifecycle verification for ordinary setup and teardown failures. |
+| P1 | Reviewed publication provides atomic visibility under cooperating-writer assumptions. Crash durability is a separate guarantee. | Document the supported writer coordination contract and validate durability before claiming it. |
+| P2 | The child setup safety rationale needs to cover the complete pre-exec operation and descriptor ownership. | Improve local safety documentation and maintain setup regression coverage. |
+| P2 | Review-state cleanup errors are not consistently observable. | Add appropriate cleanup diagnostics without relaxing admission or reconciliation. |
+| P2 | Initialized checkout invariants are expressed partly through internal assertions and indexing. | Consider representing initialized state explicitly when next modifying the checkout implementation. |
+
+Relevant source locations: `src/executor/workspace.rs`,
+`src/executor/sandbox.rs`, `src/executor/checkout.rs`,
+`src/executor/checkout/linux/tree.rs`, `host-tools/src/service.rs`,
+`host-tools/src/service/ask.rs`, and `host-tools/src/lib.rs`.
+
+The supported topology, lease semantics, and executor selection remain as
+described in section 8.3 and the host operator guide. In particular, lease
+expiry governs new opens, and publication does not promise crash durability
+or coordination with non-cooperating external writers. These follow-ups are
+maintenance work within the established scope.
+
 ## 15. Rust engineering and repository conventions
 
 ### 15.1 Libraries and patterns under consideration
