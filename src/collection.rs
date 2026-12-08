@@ -20,6 +20,10 @@ impl Default for CollectionBudget {
 }
 
 impl CollectionBudget {
+    pub(crate) fn new(bytes: usize, items: usize) -> Self {
+        Self { bytes, items }
+    }
+
     pub(crate) fn bytes(&mut self, count: usize) -> Result<(), ()> {
         self.bytes = self.bytes.checked_sub(count).ok_or(())?;
         Ok(())

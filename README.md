@@ -67,6 +67,17 @@ Overflow fails the run rather than returning partial results or continuing
 with truncated data. These limits do not sandbox native tool code or cap its
 own allocations.
 
+Each run also has a fixed retained-history budget of 64 MiB and 262,144
+structural items, independent of context compaction and `RunLimits`.
+It counts user and retained assistant text, tool call IDs, names, JSON
+arguments and results, and the duplicate IDs used for run-wide validation.
+Compaction only changes requests, not this cumulative budget. Exceeding it
+returns `ProviderError::RetainedHistoryLimit` instead of silently discarding
+history or sending incomplete tool-call/result groups. Oversized initial
+input is rejected before a run starts; later overflow fails the run without
+rolling back tool effects. This is a structural payload bound, not an exact
+process memory cap or a durable history policy.
+
 ## Design
 
 - **Agents** are reusable definitions; `AgentRuntime` owns execution,
