@@ -1,5 +1,43 @@
 //! Offline, full-runtime benchmarks. See benchmarks/README.md.
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering::Relaxed};
 use std::{future::Future, hint::black_box, num::NonZeroUsize, time::Instant};
+
+struct CountingAllocator;
+static COUNT: AtomicBool = AtomicBool::new(false);
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
+static BYTES: AtomicUsize = AtomicUsize::new(0);
+
+#[global_allocator]
+static ALLOCATOR: CountingAllocator = CountingAllocator;
+
+// Count successful allocation/reallocation requests, not live or peak memory.
+unsafe impl GlobalAlloc for CountingAllocator {
+    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc(layout) };
+        record(ptr, layout.size());
+        ptr
+    }
+    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
+        let ptr = unsafe { System.alloc_zeroed(layout) };
+        record(ptr, layout.size());
+        ptr
+    }
+    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
+        let ptr = unsafe { System.realloc(ptr, layout, size) };
+        record(ptr, size);
+        ptr
+    }
+    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
+        unsafe { System.dealloc(ptr, layout) };
+    }
+}
+fn record(ptr: *mut u8, size: usize) {
+    if !ptr.is_null() && COUNT.load(Relaxed) {
+        ALLOCS.fetch_add(1, Relaxed);
+        BYTES.fetch_add(size, Relaxed);
+    }
+}
 
 use futures_util::{future::join_all, stream};
 use serde_json::{Value, json};
@@ -8,7 +46,7 @@ use taru::provider::{
     ConversationItem, ModelEvent, ModelRequest, ModelStream, ModelToolCall, Provider,
 };
 use taru::{
-    Agent, AgentRuntime, Episode, EpisodicStore, RunLimits, SqliteMemory, ToolCatalog,
+    Agent, AgentRuntime, Compaction, Episode, EpisodicStore, RunLimits, SqliteMemory, ToolCatalog,
     ToolDiscovery, ToolSet,
 };
 
@@ -36,7 +74,18 @@ fn events(event: ModelEvent) -> ModelStream {
 
 impl Provider for Script {
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
-        let turn = (request.messages.len() - 1) / 2;
+        let turn = match request.messages.last().unwrap() {
+            ConversationItem::ToolResult { call_id, .. } if call_id == "select" => 1,
+            ConversationItem::ToolResult { call_id, .. } => {
+                call_id
+                    .strip_prefix("call_")
+                    .unwrap()
+                    .parse::<usize>()
+                    .unwrap()
+                    + 1
+            }
+            _ => 0,
+        };
         let lazy = matches!(self.catalog, Some((_, ToolDiscovery::Lazy)));
         if let Some((size, ToolDiscovery::Lazy)) = self.catalog
             && turn == 0
@@ -86,9 +135,18 @@ impl Provider for Script {
 }
 
 fn agent(calls: usize, catalog: Option<(usize, ToolDiscovery)>) -> Agent {
+    compact_agent(calls, catalog, Compaction::None)
+}
+
+fn compact_agent(
+    calls: usize,
+    catalog: Option<(usize, ToolDiscovery)>,
+    compaction: Compaction,
+) -> Agent {
     let builder = Agent::builder()
         .provider(Script { calls, catalog })
-        .model("offline");
+        .model("offline")
+        .compaction(compaction);
     match catalog {
         None => builder.tool(increment::tool(), ToolDiscovery::Eager),
         Some((size, discovery)) => {
@@ -126,6 +184,20 @@ async fn measure<F: Future<Output = ()>>(
         let start = Instant::now();
         workload().await;
         samples.push(start.elapsed().as_secs_f64() * 1_000_000.0);
+    }
+    if std::env::var_os("TARU_BENCH_ALLOCATIONS").is_some() {
+        ALLOCS.store(0, Relaxed);
+        BYTES.store(0, Relaxed);
+        COUNT.store(true, Relaxed);
+        for _ in 0..batches {
+            workload().await;
+        }
+        COUNT.store(false, Relaxed);
+        eprintln!(
+            "allocations,{label},{batches},{},{}",
+            ALLOCS.load(Relaxed),
+            BYTES.load(Relaxed)
+        );
     }
     samples.sort_by(f64::total_cmp);
     let median = samples[batches / 2];
@@ -233,6 +305,33 @@ async fn main() {
         max_tool_calls: 256,
         max_concurrent_runs: None,
     });
+    if std::env::var_os("TARU_BENCH_HISTORY").is_some() {
+        for calls in [8, 32, 128, 256] {
+            for (kind, compaction) in [
+                ("history", Compaction::None),
+                (
+                    "window",
+                    Compaction::SlidingWindow {
+                        retain_recent: 4,
+                        max_input_tokens: 1024,
+                    },
+                ),
+                (
+                    "threshold",
+                    Compaction::TokenThreshold {
+                        max_input_tokens: 1024,
+                    },
+                ),
+            ] {
+                let agent = compact_agent(calls, None, compaction);
+                measure(&format!("{kind}_{calls}"), 51, calls, || {
+                    run(&runtime, &agent)
+                })
+                .await;
+            }
+        }
+        return;
+    }
     let native = agent(1, None);
     measure("native_dispatch", 101, 1, || run(&runtime, &native)).await;
     for size in [1, 10, 100, 1000] {
