@@ -1,0 +1,14 @@
+workload,samples,units_per_sample,median_us,p95_us,units_per_second_at_median
+native_dispatch,101,1,4.839,5.580,206654.267
+catalog_eager_1,101,1,4.689,5.200,213265.089
+catalog_lazy_1,101,1,9.878,10.820,101235.068
+catalog_eager_10,101,1,12.934,16.771,77315.602
+catalog_lazy_10,101,1,10.500,14.377,95238.095
+catalog_eager_100,101,1,90.760,139.421,11018.070
+catalog_lazy_100,101,1,8.786,9.408,113817.437
+catalog_eager_1000,101,1,947.770,1078.164,1055.108
+catalog_lazy_1000,101,1,10.450,11.101,95693.780
+catalog_browse_1,101,1,11.251,12.333,88880.988
+catalog_browse_10,101,1,11.662,12.243,85748.585
+catalog_browse_100,101,1,10.961,11.662,91232.552
+catalog_browse_1000,101,1,19.186,20.328,52121.338

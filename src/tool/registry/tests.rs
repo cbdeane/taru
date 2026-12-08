@@ -216,3 +216,98 @@ fn collections_and_agents_reject_duplicate_paths() {
         Err(AgentBuildError::DuplicateToolPath(path)) if path == "echo"
     ));
 }
+
+#[tokio::test]
+async fn indexed_discovery_preserves_order_and_registration_boundaries() {
+    let registry = ToolRegistry::bind(vec![
+        (
+            ToolRegistration::Set(set("first")),
+            ToolDiscovery::Lazy.into(),
+        ),
+        (
+            ToolRegistration::Tool(echo::tool()),
+            ToolDiscovery::Eager.into(),
+        ),
+        (
+            ToolRegistration::Set(set("last")),
+            ToolDiscovery::Lazy.into(),
+        ),
+    ])
+    .unwrap();
+    let mut run = registry.for_run();
+    async fn discover(run: &mut RunTools<'_>, args: Value) -> Value {
+        let pending = run.prepare(DISCOVERY_NAME, args).await.unwrap();
+        run.invoke(
+            pending,
+            |_, _, _| async { panic!("unexpected approval") },
+            || {},
+        )
+        .await
+        .unwrap()
+    }
+    let roots = discover(&mut run, json!({"action":"list"})).await;
+    assert_eq!(roots["entries"][0]["path"], "first");
+    assert_eq!(roots["entries"][1]["path"], "last");
+    let search = discover(
+        &mut run,
+        json!({"action":"search","query":"  ADD TWO  ","offset":1}),
+    )
+    .await;
+    assert_eq!(
+        search["entries"],
+        json!([{"path":"last.add","description":"Add two integers","kind":"tool"}])
+    );
+    assert_eq!(search["next_offset"], Value::Null);
+    for args in [
+        json!({"action":"list","path":"first.add"}),
+        json!({"action":"list","path":""}),
+        json!({"action":"select","path":"echo"}),
+        json!({"action":"select","path":"first"}),
+        json!({"action":"select","path":"unknown"}),
+    ] {
+        assert!(discover(&mut run, args).await["error"].is_string());
+    }
+    assert!(matches!(
+        run.prepare("taru_tool_0", json!({"a":1,"b":2})).await,
+        Err(ProviderError::ToolNotExposed(_))
+    ));
+    assert!(matches!(
+        run.prepare("taru_tool_2", json!({"a":1,"b":2})).await,
+        Err(ProviderError::UnregisteredTool(_))
+    ));
+    for path in ["last.add", "first.add", "last.add"] {
+        let selected = discover(&mut run, json!({"action":"select","path":path})).await;
+        assert_eq!(selected["path"], path);
+    }
+    let definitions = run.definitions();
+    assert_eq!(
+        definitions
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["taru_tool_0", "echo", "taru_tool_1", DISCOVERY_NAME]
+    );
+    let pending = run
+        .prepare("taru_tool_0", json!({"a":1,"b":2}))
+        .await
+        .unwrap();
+    assert_eq!(
+        run.invoke(
+            pending,
+            |_, _, _| async { panic!("unexpected approval") },
+            || {}
+        )
+        .await
+        .unwrap(),
+        json!(3)
+    );
+    assert_eq!(
+        registry
+            .for_run()
+            .definitions()
+            .iter()
+            .map(|d| d.name.as_str())
+            .collect::<Vec<_>>(),
+        ["echo", DISCOVERY_NAME]
+    );
+}

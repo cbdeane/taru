@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::HashMap;
 
 use schemars::{JsonSchema, schema_for};
 use serde::{Deserialize, Serialize};
@@ -24,22 +25,29 @@ pub(super) struct DiscoveryEntry {
     description: String,
     kind: DiscoveryKind,
     #[serde(skip)]
-    callable: Option<String>,
+    callable: Option<(String, usize)>,
+    #[serde(skip)]
+    search_path: String,
+    #[serde(skip)]
+    search_description: String,
 }
 
 impl DiscoveryEntry {
     pub(super) fn group(path: String, description: &str, kind: DiscoveryKind) -> Self {
+        let description: String = description.chars().take(160).collect();
         Self {
+            search_path: path.to_lowercase(),
+            search_description: description.to_lowercase(),
             path,
-            description: description.chars().take(160).collect(),
+            description,
             kind,
             callable: None,
         }
     }
 
-    pub(super) fn tool(path: String, description: &str, callable: String) -> Self {
+    pub(super) fn tool(path: String, description: &str, callable: String, index: usize) -> Self {
         let mut entry = Self::group(path, description, DiscoveryKind::Tool);
-        entry.callable = Some(callable);
+        entry.callable = Some((callable, index));
         entry
     }
 
@@ -86,6 +94,8 @@ impl DiscoveryRequest {
 pub(super) struct Discovery {
     pub(super) definition: ToolDefinition,
     entries: Vec<DiscoveryEntry>,
+    by_path: HashMap<String, usize>,
+    children: HashMap<String, Vec<usize>>,
 }
 
 impl Discovery {
@@ -109,6 +119,16 @@ impl Discovery {
             let short: String = entry.description.chars().take(40).collect();
             description.push_str(&format!(" {}: {short}.", entry.path));
         }
+        let mut by_path = HashMap::new();
+        let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+        for (index, entry) in entries.iter().enumerate() {
+            by_path.insert(entry.path.clone(), index);
+            // Empty string denotes roots; valid registered paths cannot be empty.
+            children
+                .entry(entry.parent().unwrap_or_default().to_owned())
+                .or_default()
+                .push(index);
+        }
         Some(Self {
             definition: ToolDefinition {
                 name: DISCOVERY_NAME.into(),
@@ -116,13 +136,15 @@ impl Discovery {
                 parameters,
             },
             entries,
+            by_path,
+            children,
         })
     }
 
     pub(super) fn execute(
         &self,
         request: DiscoveryRequest,
-        exposed: &mut HashSet<String>,
+        exposed: &mut Cow<'_, [usize]>,
     ) -> Value {
         let offset = request.offset.unwrap_or_default();
         match request.action {
@@ -130,14 +152,18 @@ impl Discovery {
                 let path = request.path.as_deref();
                 if let Some(path) = path
                     && !self
-                        .entries
-                        .iter()
-                        .any(|entry| entry.path == path && entry.callable.is_none())
+                        .by_path
+                        .get(path)
+                        .is_some_and(|&index| self.entries[index].callable.is_none())
                 {
                     return json!({ "error": "Unknown lazy tool group; list roots to browse available paths." });
                 }
                 page(
-                    self.entries.iter().filter(|entry| entry.parent() == path),
+                    self.children
+                        .get(path.unwrap_or_default())
+                        .into_iter()
+                        .flatten()
+                        .map(|&index| &self.entries[index]),
                     offset,
                 )
             }
@@ -153,23 +179,26 @@ impl Discovery {
                 let query = query.to_lowercase();
                 page(
                     self.entries.iter().filter(|entry| {
-                        entry.path.to_lowercase().contains(&query)
-                            || entry.description.to_lowercase().contains(&query)
+                        entry.search_path.contains(&query)
+                            || entry.search_description.contains(&query)
                     }),
                     offset,
                 )
             }
             Action::Select => {
-                let selection = self
-                    .entries
-                    .iter()
-                    .find(|entry| Some(entry.path.as_str()) == request.path.as_deref());
-                let Some((entry, name)) =
+                let selection = request
+                    .path
+                    .as_deref()
+                    .and_then(|path| self.by_path.get(path))
+                    .map(|&index| &self.entries[index]);
+                let Some((entry, (name, index))) =
                     selection.and_then(|entry| entry.callable.as_ref().map(|name| (entry, name)))
                 else {
                     return json!({ "error": "Unknown lazy tool path; list or search for a tool to select." });
                 };
-                exposed.insert(name.clone());
+                if let Err(position) = exposed.binary_search(index) {
+                    exposed.to_mut().insert(position, *index);
+                }
                 json!({ "path": entry.path, "name": name, "available": "next_turn" })
             }
         }

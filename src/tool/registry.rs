@@ -1,4 +1,5 @@
-use std::collections::HashSet;
+use std::borrow::Cow;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 
 use serde_json::Value;
@@ -34,19 +35,21 @@ impl ToolRegistration {
 
 struct RegisteredTool {
     tool: Tool,
-    discovery: ToolDiscovery,
     profile: Option<String>,
     requirements: Vec<ExecutionRequirement>,
 }
 
 pub(crate) struct ToolRegistry {
     tools: Vec<RegisteredTool>,
+    by_name: HashMap<String, usize>,
+    eager: Vec<usize>,
     discovery: Option<Discovery>,
 }
 
 pub(crate) struct RunTools<'a> {
     registry: &'a ToolRegistry,
-    exposed: HashSet<String>,
+    // Sorted registry indices: registration order, independent of selection order.
+    exposed: Cow<'a, [usize]>,
     builtins: Vec<Tool>,
     executor: Option<&'a Executor>,
 }
@@ -94,6 +97,7 @@ impl ToolRegistry {
 
         let mut tools = Vec::new();
         let mut descriptors = Vec::new();
+        let mut eager = Vec::new();
         let mut next_alias = 0;
         for (registration, options) in registrations {
             let mode = options.discovery;
@@ -144,7 +148,10 @@ impl ToolRegistry {
                         path.clone(),
                         &tool.definition.description,
                         tool.definition.name.clone(),
+                        tools.len(),
                     ));
+                } else {
+                    eager.push(tools.len());
                 }
                 if parent.is_some() {
                     tool.definition.description =
@@ -152,7 +159,6 @@ impl ToolRegistry {
                 }
                 tools.push(RegisteredTool {
                     tool,
-                    discovery: mode,
                     profile: profile.clone(),
                     requirements: options.requirements.clone(),
                 });
@@ -195,8 +201,15 @@ impl ToolRegistry {
                 }
             }
         }
+        let by_name = tools
+            .iter()
+            .enumerate()
+            .map(|(index, tool)| (tool.tool.definition.name.clone(), index))
+            .collect();
         Ok(Self {
             tools,
+            by_name,
+            eager,
             discovery: Discovery::new(descriptors),
         })
     }
@@ -204,7 +217,7 @@ impl ToolRegistry {
     pub(crate) fn for_run(&self) -> RunTools<'_> {
         RunTools {
             registry: self,
-            exposed: HashSet::new(),
+            exposed: Cow::Borrowed(&self.eager),
             builtins: Vec::new(),
             executor: None,
         }
@@ -247,12 +260,6 @@ impl ToolRegistry {
     }
 }
 
-impl RegisteredTool {
-    fn is_exposed(&self, exposed: &HashSet<String>) -> bool {
-        self.discovery == ToolDiscovery::Eager || exposed.contains(&self.tool.definition.name)
-    }
-}
-
 impl<'a> RunTools<'a> {
     pub(crate) fn set_executor(&mut self, executor: Option<&'a Executor>) {
         self.executor = executor;
@@ -263,11 +270,9 @@ impl<'a> RunTools<'a> {
     }
 
     pub(crate) fn definitions(&self) -> Vec<ToolDefinition> {
-        self.registry
-            .tools
+        self.exposed
             .iter()
-            .filter(|tool| tool.is_exposed(&self.exposed))
-            .map(|tool| tool.tool.definition.clone())
+            .map(|&index| self.registry.tools[index].tool.definition.clone())
             .chain(self.builtins.iter().map(|tool| tool.definition.clone()))
             .chain(
                 self.registry
@@ -293,15 +298,15 @@ impl<'a> RunTools<'a> {
         {
             (shell, None, &[][..])
         } else {
-            let tool = self
+            let &index = self
                 .registry
-                .tools
-                .iter()
-                .find(|tool| tool.tool.definition.name == name)
+                .by_name
+                .get(name)
                 .ok_or_else(|| ProviderError::UnregisteredTool(name.into()))?;
-            if !tool.is_exposed(&self.exposed) {
+            if self.exposed.binary_search(&index).is_err() {
                 return Err(ProviderError::ToolNotExposed(name.into()));
             }
+            let tool = &self.registry.tools[index];
             (
                 &tool.tool,
                 tool.profile.as_deref(),

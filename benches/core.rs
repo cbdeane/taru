@@ -58,6 +58,7 @@ async fn increment(number: u32) -> Result<u32, &'static str> {
 struct Script {
     calls: usize,
     catalog: Option<(usize, ToolDiscovery)>,
+    browse: bool,
 }
 
 fn call(id: String, name: &str, arguments: Value) -> ModelEvent {
@@ -74,6 +75,38 @@ fn events(event: ModelEvent) -> ModelStream {
 
 impl Provider for Script {
     async fn stream(&self, request: ModelRequest) -> Result<ModelStream, ProviderError> {
+        if self.browse {
+            let (size, _) = self.catalog.unwrap();
+            let event = match request.messages.last().unwrap() {
+                ConversationItem::Message(_) => call(
+                    "list".into(),
+                    "taru_discover_tools",
+                    json!({"action":"list", "path":format!("catalog.set_{}", size - 1)}),
+                ),
+                ConversationItem::ToolResult { call_id, output } if call_id == "list" => {
+                    assert_eq!(
+                        output["entries"][0]["path"],
+                        format!("catalog.set_{}.increment", size - 1)
+                    );
+                    call(
+                        "search".into(),
+                        "taru_discover_tools",
+                        json!({"action":"search", "query":format!("CATALOG.SET_{}.INCREMENT", size - 1)}),
+                    )
+                }
+                ConversationItem::ToolResult { call_id, output } if call_id == "search" => {
+                    assert_eq!(output["entries"].as_array().unwrap().len(), 1);
+                    assert_eq!(
+                        output["entries"][0]["path"],
+                        format!("catalog.set_{}.increment", size - 1)
+                    );
+                    ModelEvent::TextDelta("done".into())
+                }
+                _ => panic!("unexpected browse history"),
+            };
+            assert_eq!(request.tools.len(), 1);
+            return Ok(events(event));
+        }
         let turn = match request.messages.last().unwrap() {
             ConversationItem::ToolResult { call_id, .. } if call_id == "select" => 1,
             ConversationItem::ToolResult { call_id, .. } => {
@@ -143,8 +176,21 @@ fn compact_agent(
     catalog: Option<(usize, ToolDiscovery)>,
     compaction: Compaction,
 ) -> Agent {
+    catalog_agent(calls, catalog, compaction, false)
+}
+
+fn catalog_agent(
+    calls: usize,
+    catalog: Option<(usize, ToolDiscovery)>,
+    compaction: Compaction,
+    browse: bool,
+) -> Agent {
     let builder = Agent::builder()
-        .provider(Script { calls, catalog })
+        .provider(Script {
+            calls,
+            catalog,
+            browse,
+        })
         .model("offline")
         .compaction(compaction);
     match catalog {
@@ -345,6 +391,16 @@ async fn main() {
             })
             .await;
         }
+    }
+    if std::env::var_os("TARU_BENCH_CATALOG").is_some() {
+        for size in [1, 10, 100, 1000] {
+            let agent = catalog_agent(0, Some((size, ToolDiscovery::Lazy)), Compaction::None, true);
+            measure(&format!("catalog_browse_{size}"), 101, 1, || {
+                run(&runtime, &agent)
+            })
+            .await;
+        }
+        return;
     }
     for calls in [8, 32, 128, 256] {
         let agent = agent(calls, None);
