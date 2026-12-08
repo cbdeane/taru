@@ -1,0 +1,155 @@
+<p align="center">
+  <img src="images/taru-with-text.png" alt="Taru and Salli Sotka, the goldeneye mascot" width="420">
+</p>
+
+<h1 align="center">Build legends. Go deeper.</h1>
+
+Taru is an early-stage, Rust-native framework for building agents with typed
+tools, reusable configuration, and explicit execution authority. Start with
+ordinary Rust functions and a model provider. Opt into memory, human approval,
+or operating-system confinement as your application needs them.
+
+## Getting started
+
+Clone the repository and run the offline example with a recent Rust toolchain
+supporting edition 2024:
+
+```sh
+git clone https://github.com/cbdeane/taru.git
+cd taru
+cargo run --locked --example hello
+```
+
+No API key or host service is needed for this example.
+
+To use Taru in a Rust application today, add the Git dependency:
+
+```toml
+[dependencies]
+taru = { git = "https://github.com/cbdeane/taru.git" }
+tokio = { version = "1", features = ["macros", "rt"] }
+```
+
+Taru's OpenAI adapter uses `OPENAI_API_KEY` from the application's environment.
+Choose a model available to your account via `OPENAI_MODEL`.
+
+```rust
+use taru::{Agent, AgentRuntime, ToolDiscovery::Eager, tool};
+use taru::provider::OpenAI;
+
+#[tool(description = "Add two integers")]
+async fn add(a: i64, b: i64) -> Result<i64, &'static str> {
+    a.checked_add(b).ok_or("integer overflow")
+}
+
+#[tokio::main(flavor = "current_thread")]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let agent = Agent::builder()
+        .provider(OpenAI::from_env()?)
+        .model(std::env::var("OPENAI_MODEL")?)
+        .system_prompt("Use the available tools to answer questions.")
+        .tool(add::tool(), Eager)
+        .build()?;
+
+    let response = AgentRuntime::new().run(&agent, "What is 12 + 30?").await?;
+    println!("{}", response.text());
+    Ok(())
+}
+```
+
+The macro derives the model-facing argument schema from the Rust signature.
+The original function remains callable from ordinary Rust code.
+
+## Design
+
+- **Agents** are reusable definitions; `AgentRuntime` owns execution,
+  cancellation, results, and observation.
+- **Tools** are ordinary typed Rust operations. Register individual tools,
+  logical `ToolSet`s, or `ToolCatalog`s explicitly. `Eager` and `Lazy` control
+  when their schemas become visible to the model.
+- **Context and memory** are separate concerns. Conversation compaction, scoped
+  episodic and curated memory, preferences, rules, learned context, and Agent
+  Skills are independently configurable.
+- **Authority** is explicit. Approval rules govern invocation; resource
+  authorization belongs at the resource boundary, and isolation requires an
+  actual enforcing executor.
+
+## Execution and security
+
+Normal native Rust tools run in the application process with its permissions.
+Registration and approval do not sandbox arbitrary Rust code.
+
+For applications that need a constrained Linux shell, use the bundled executor:
+
+```rust
+use taru::{Agent, AgentRuntime, BundledExecutor};
+use taru::provider::OpenAI;
+
+let agent = Agent::builder()
+    .provider(OpenAI::from_env()?)
+    .model(std::env::var("OPENAI_MODEL")?)
+    .shell("workspace")
+    .build()?;
+
+let runtime = AgentRuntime::new()
+    .with_executor(BundledExecutor::workspace("./project")?);
+
+let response = runtime.run(&agent, "Summarize this project.").await?;
+```
+
+The workspace preset exposes a read-only workspace and private scratch, with
+no configured sandbox network access. The bundled executor requires packaged
+Linux helpers and kernel namespace support, but no Taru host daemon.
+
+For centrally administered hosts, Taru also provides an optional host-service
+executor with cgroup-based resource controls, protected-file read decisions
+and approvals backed by eBPF LSM enforcement, and configured network services.
+The supported shared-host boundary uses dedicated Linux application identities
+and broker endpoints. Explicitly required unsupported guarantees fail closed.
+
+See the [host operator guide](host-tools/README.md) for deployment, prerequisites,
+policy inspection, and limitations. Executable-backed tools are an additional
+execution option; their developer-facing API is still evolving.
+
+## Status
+
+Taru is pre-1.0 and under active development. The initial filtering milestone
+is implemented for its documented Linux deployment scope. Native connectors,
+credential management, durable workflows, and remote execution are future
+work. The [engineering specification](TARU_LLM_ENGINEERING_SPEC.md) describes
+the direction and distinguishes implemented features from proposed designs.
+
+## Development
+
+```sh
+cargo fmt --all -- --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --all-targets --locked
+cargo test --doc --locked
+```
+
+The ordinary test suite does not require paid inference. Linux confinement
+integration tests use separately supplied helpers; privileged host-service
+verification belongs in an appropriate disposable Linux environment. See
+the [engineering specification](TARU_LLM_ENGINEERING_SPEC.md) and
+[host operator guide](host-tools/README.md) for those test paths.
+
+## Meet Salli Sotka
+
+<img src="images/taru-no-text.png" alt="Salli Sotka, a female goldeneye duck" width="180" align="right">
+
+*Taru* means a legend or mythical tale in Finnish. In the opening of the
+*Kalevala*, the goldeneye lays six golden eggs and one iron egg on Ilmatar's
+knee; their broken fragments form the world. A fitting inspiration for a
+framework that gives developers the foundations to build something new.
+
+Our goldeneye is **Salli Sotka**. Her name evokes the Finnish *sallia*, to allow
+or permit. As a diving duck she also reflects Taru's approach to security:
+going beneath the userspace abstraction when genuine kernel enforcement is
+needed. Serious systems engineering deserves a little duck-shaped joy.
+
+<br clear="all">
+
+## License
+
+A project license has not yet been selected.

@@ -1,0 +1,40 @@
+# Root-controlled paths; the dedicated shell UID must be able to traverse
+# and read the workspace and helpers. Keep the fixture inode stable.
+TARU_WORKSPACE=/srv/taru/workspace
+TARU_FIXTURE=/srv/taru/workspace/fixture.txt
+TARU_BWRAP=/usr/local/libexec/taru/bwrap
+TARU_BUSYBOX=/usr/local/libexec/taru/busybox
+TARU_APP_UID=1000
+TARU_SHELL_UID=1001
+TARU_SHELL_GID=1001
+# Set to ask to require a fresh host administrator decision for fixture reads.
+TARU_FIXTURE_READ=deny
+# Additional files go in the common /etc/taru/protected.conf:
+# TARU_PROTECTED_FILES='{"report":"/srv/taru/workspace/report.txt"}'
+# Each app selects its own decisions (unlisted protected files deny):
+# TARU_RESOURCE_READS='{"report":"ask"}'
+# Optional for Ask: 1–600 seconds (default 30); leases remain at most 30 seconds.
+TARU_ASK_MAX_RUNTIME_SECS=30
+# Optional shared execution budgets; require the corresponding delegated cgroup controllers.
+# TARU_MAX_PROCESSES=128
+# TARU_MAX_MEMORY_BYTES=536870912
+# TARU_CPU_MILLICORES=500
+# TARU_MAX_OPEN_FILES=256
+# TARU_SCRATCH_BYTES=16777216
+# Ordinary shell and worker timeout, 1–600 seconds (default 30).
+# TARU_EXECUTION_TIMEOUT_SECS=30
+# Maximum captured bytes per stdout/stderr stream, 1–40960 (default 32768).
+# TARU_MAX_OUTPUT_BYTES_PER_STREAM=32768
+# Optional TCP/UDP relays. Each entry maps a sandbox loopback port to a fixed host-side endpoint.
+# TARU_TCP="8443=192.0.2.10:443 2222=192.0.2.20:22"
+# TARU_UDP="8125=192.0.2.30:8125"
+# Optional read gateways (GET/HEAD only). The shell uses HTTP on the local port.
+# TARU_HTTPS="8080=https://registry.npmjs.org"
+# TARU_HTTP="8081=http://mirror.example.test"
+# Optional sandbox-only DNS, pointing names at configured loopback relays.
+# TARU_HTTPS="127.0.0.2:8080=https://registry.npmjs.org"
+# TARU_DNS="registry.test=127.0.0.2"
+# Optional Git read gateway, backed by credential-free SSH with pinned host keys.
+# TARU_GIT_OVER_SSH='{"8082":{"ssh":"/usr/bin/ssh","known_hosts":"/etc/taru/git-known-hosts","host":"git.example.test","user":"git-reader","repository":"/srv/git/project.git"}}'
+# Optional root-owned JSON defining host-installed workers and their network profiles.
+# TARU_WORKER_CONFIG=/etc/taru/workers.json

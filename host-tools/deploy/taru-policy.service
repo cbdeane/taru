@@ -1,0 +1,17 @@
+[Unit]
+Description=Taru shared BPF workspace service
+Requires=taru-init.service
+After=taru-init.service
+
+[Service]
+Type=exec
+EnvironmentFile=/etc/taru/host.conf
+EnvironmentFile=-/etc/taru/protected.conf
+RuntimeDirectory=taru-shared
+RuntimeDirectoryMode=0755
+ExecStart=/usr/local/libexec/taru/taru-policy serve /run/taru-shared/executor.sock /sys/fs/bpf/taru/enforcer /sys/fs/cgroup/taru-shared ${TARU_WORKSPACE} ${TARU_FIXTURE} ${TARU_BWRAP} ${TARU_BUSYBOX} ${TARU_APP_UID} ${TARU_SHELL_UID} ${TARU_SHELL_GID} ${TARU_FIXTURE_READ}
+Restart=on-failure
+RestartSec=1s
+
+[Install]
+WantedBy=multi-user.target

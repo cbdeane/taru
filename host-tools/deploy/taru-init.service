@@ -1,0 +1,13 @@
+[Unit]
+Description=Initialize Taru shared BPF enforcement
+After=local-fs.target
+RequiresMountsFor=/sys/fs/bpf /sys/fs/cgroup /sys/kernel/security
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+EnvironmentFile=/etc/taru/host.conf
+EnvironmentFile=-/etc/taru/protected.conf
+ExecStartPre=/bin/mkdir -p -m 0700 /sys/fs/bpf/taru
+ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/taru-shared
+ExecStart=/usr/local/libexec/taru/taru-init install /sys/fs/bpf/taru/enforcer /sys/fs/cgroup/taru-shared ${TARU_FIXTURE}

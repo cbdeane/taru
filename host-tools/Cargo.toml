@@ -1,0 +1,23 @@
+[package]
+name = "taru-host-tools"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+bytes = "1"
+futures-util = "0.3"
+http-body-util = "0.1"
+hyper = { version = "1", features = ["http1", "server"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+libbpf-rs = { version = "0.27.2", default-features = false }
+libc = "0.2"
+taru = { path = ".." }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt", "sync", "time"] }
+serde_json = "1"
+serde = { version = "1", features = ["derive"] }
+reqwest = { version = "0.13.5", features = ["stream"] }
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+schemars = "1"

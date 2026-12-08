@@ -1,0 +1,268 @@
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use pulldown_cmark::{Event, Options, Parser, Tag, TagEnd};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::{CuratedLookup, CuratedRecord, CuratedStore, MemoryError};
+
+/// Markdown-authored records with a durable, app-scoped SQLite index.
+#[derive(Clone)]
+pub struct MarkdownMemory(Arc<Mutex<Connection>>);
+
+#[derive(Debug, thiserror::Error)]
+pub enum MarkdownMemoryError {
+    #[error("Curated memory index operation failed")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("Curated memory worker stopped")]
+    Worker(#[from] tokio::task::JoinError),
+    #[error("Curated memory connection lock poisoned")]
+    Lock,
+    #[error("A managed heading needs a valid ID and exactly one positive integer revision")]
+    InvalidHeading,
+    #[error("Duplicate managed heading ID: {0}")]
+    DuplicateId(String),
+    #[error("Curated record ID and revision must be valid")]
+    InvalidRevision,
+    #[error("Conflicting entries for curated record {id} at revision {revision}")]
+    Conflict { id: String, revision: i64 },
+}
+
+impl MarkdownMemory {
+    pub async fn open(index: impl AsRef<Path>) -> Result<Self, MarkdownMemoryError> {
+        let index = index.as_ref().to_owned();
+        tokio::task::spawn_blocking(move || {
+            let connection = Connection::open(index)?;
+            connection.execute_batch(
+                "CREATE TABLE IF NOT EXISTS taru_curated (
+                    id TEXT PRIMARY KEY NOT NULL,
+                    revision INTEGER NOT NULL,
+                    heading TEXT,
+                    content TEXT,
+                    source TEXT
+                );",
+            )?;
+            Ok(Self(Arc::new(Mutex::new(connection))))
+        })
+        .await?
+    }
+
+    /// Imports root-level headings marked `{#stable-id revision=1}` and their bodies.
+    /// `source` is an app-chosen citation label. Missing sections leave the index intact.
+    pub async fn import_markdown(
+        &self,
+        source: impl Into<String>,
+        markdown: impl Into<String>,
+    ) -> Result<(), MarkdownMemoryError> {
+        let source = source.into();
+        let markdown = markdown.into();
+        self.with_connection(move |connection| {
+            let records = sections(&source, &markdown)?;
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for record in records {
+                apply(&transaction, &record.id, record.revision, Some(&record))?;
+            }
+            Ok(transaction.commit()?)
+        })
+        .await
+    }
+
+    /// Writes a tombstone, even if this ID has not yet been imported.
+    /// Older revisions are ignored; a different entry at the same revision is an error.
+    pub async fn withdraw(
+        &self,
+        id: impl Into<String>,
+        revision: i64,
+    ) -> Result<(), MarkdownMemoryError> {
+        let id = id.into();
+        if !super::valid_curated_id(&id) || revision <= 0 {
+            return Err(MarkdownMemoryError::InvalidRevision);
+        }
+        self.with_connection(move |connection| {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            apply(&transaction, &id, revision, None)?;
+            Ok(transaction.commit()?)
+        })
+        .await
+    }
+
+    async fn with_connection<T: Send + 'static>(
+        &self,
+        operation: impl FnOnce(&mut Connection) -> Result<T, MarkdownMemoryError> + Send + 'static,
+    ) -> Result<T, MarkdownMemoryError> {
+        let connection = Arc::clone(&self.0);
+        tokio::task::spawn_blocking(move || {
+            let mut connection = connection.lock().map_err(|_| MarkdownMemoryError::Lock)?;
+            operation(&mut connection)
+        })
+        .await?
+    }
+}
+
+impl CuratedStore for MarkdownMemory {
+    async fn search(&self, query: &str, limit: usize) -> Result<Vec<CuratedRecord>, MemoryError> {
+        let terms: Vec<_> = query.split_whitespace().map(str::to_lowercase).collect();
+        if terms.is_empty() || limit == 0 {
+            return Ok(Vec::new());
+        }
+        Ok(self
+            .with_connection(move |connection| {
+                let mut statement = connection.prepare(
+                    "SELECT id, revision, heading, content, source FROM taru_curated
+                 WHERE heading IS NOT NULL ORDER BY id",
+                )?;
+                let mut records = Vec::new();
+                for record in statement.query_map([], read_record)? {
+                    let record = record?;
+                    let text = format!("{}\n{}", record.heading, record.content).to_lowercase();
+                    if terms.iter().all(|term| text.contains(term)) {
+                        records.push(record);
+                        if records.len() == limit {
+                            break;
+                        }
+                    }
+                }
+                Ok(records)
+            })
+            .await?)
+    }
+
+    async fn lookup(&self, id: &str) -> Result<CuratedLookup, MemoryError> {
+        let id = id.to_owned();
+        Ok(self
+            .with_connection(move |connection| Ok(lookup(connection, &id)?))
+            .await?)
+    }
+}
+
+fn read_record(row: &rusqlite::Row<'_>) -> rusqlite::Result<CuratedRecord> {
+    Ok(CuratedRecord {
+        id: row.get(0)?,
+        revision: row.get(1)?,
+        heading: row.get(2)?,
+        content: row.get(3)?,
+        source: row.get(4)?,
+    })
+}
+
+fn lookup(connection: &Connection, id: &str) -> rusqlite::Result<CuratedLookup> {
+    let result = connection
+        .query_row(
+            "SELECT id, revision, heading, content, source FROM taru_curated WHERE id = ?1",
+            [id],
+            |row| match row.get::<_, Option<String>>(2)? {
+                Some(_) => Ok(CuratedLookup::Current {
+                    record: read_record(row)?,
+                }),
+                None => Ok(CuratedLookup::Withdrawn {
+                    revision: row.get(1)?,
+                }),
+            },
+        )
+        .optional()?;
+    Ok(result.unwrap_or(CuratedLookup::NotFound))
+}
+
+fn apply(
+    connection: &Connection,
+    id: &str,
+    revision: i64,
+    incoming: Option<&CuratedRecord>,
+) -> Result<(), MarkdownMemoryError> {
+    let (current_revision, current) = match lookup(connection, id)? {
+        CuratedLookup::Current { record } => (record.revision, Some(record)),
+        CuratedLookup::Withdrawn { revision } => (revision, None),
+        CuratedLookup::NotFound => (0, None),
+    };
+    if revision < current_revision || (revision == current_revision && incoming == current.as_ref())
+    {
+        return Ok(());
+    }
+    if revision == current_revision {
+        return Err(MarkdownMemoryError::Conflict {
+            id: id.into(),
+            revision,
+        });
+    }
+    connection.execute(
+        "INSERT INTO taru_curated (id, revision, heading, content, source)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(id) DO UPDATE SET revision = excluded.revision,
+         heading = excluded.heading, content = excluded.content, source = excluded.source",
+        params![
+            id,
+            revision,
+            incoming.map(|r| &r.heading),
+            incoming.map(|r| &r.content),
+            incoming.map(|r| &r.source)
+        ],
+    )?;
+    Ok(())
+}
+
+fn sections(source: &str, markdown: &str) -> Result<Vec<CuratedRecord>, MarkdownMemoryError> {
+    let mut records = Vec::new();
+    let mut ids = std::collections::HashSet::new();
+    let mut pending: Option<(CuratedRecord, usize)> = None;
+    let mut depth = 0;
+    let mut events =
+        Parser::new_ext(markdown, Options::ENABLE_HEADING_ATTRIBUTES).into_offset_iter();
+    while let Some((event, range)) = events.next() {
+        match event {
+            Event::Start(Tag::Heading { id, attrs, .. }) if depth == 0 => {
+                if let Some((mut record, start)) = pending.take() {
+                    record.content = markdown[start..range.start].trim().into();
+                    records.push(record);
+                }
+                let mut heading = String::new();
+                for (event, _) in events.by_ref() {
+                    match event {
+                        Event::End(TagEnd::Heading(_)) => break,
+                        Event::Text(text) | Event::Code(text) => heading.push_str(&text),
+                        Event::SoftBreak | Event::HardBreak => heading.push(' '),
+                        _ => {}
+                    }
+                }
+                let mut revisions = attrs.iter().filter(|(key, _)| key.as_ref() == "revision");
+                let Some(first) = revisions.next() else {
+                    continue;
+                };
+                let ((_, Some(value)), None) = (first, revisions.next()) else {
+                    return Err(MarkdownMemoryError::InvalidHeading);
+                };
+                let revision = value
+                    .parse::<i64>()
+                    .ok()
+                    .filter(|value| *value > 0)
+                    .ok_or(MarkdownMemoryError::InvalidHeading)?;
+                let id = id
+                    .filter(|id| super::valid_curated_id(id))
+                    .ok_or(MarkdownMemoryError::InvalidHeading)?
+                    .into_string();
+                if !ids.insert(id.clone()) {
+                    return Err(MarkdownMemoryError::DuplicateId(id));
+                }
+                pending = Some((
+                    CuratedRecord {
+                        id,
+                        revision,
+                        heading,
+                        content: String::new(),
+                        source: source.into(),
+                    },
+                    range.end,
+                ));
+            }
+            Event::Start(_) => depth += 1,
+            Event::End(_) => depth -= 1,
+            _ => {}
+        }
+    }
+    if let Some((mut record, start)) = pending {
+        record.content = markdown[start..].trim().into();
+        records.push(record);
+    }
+    Ok(records)
+}

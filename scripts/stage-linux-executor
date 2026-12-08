@@ -1,0 +1,41 @@
+#!/bin/sh
+set -eu
+
+if [ "$#" -ne 2 ]; then
+    echo "usage: sh scripts/stage-linux-executor APP NEW_RELEASE_DIRECTORY" >&2
+    exit 2
+fi
+if [ "$(uname -sm)" != 'Linux x86_64' ]; then
+    echo "bundle staging currently supports x86-64 Linux" >&2
+    exit 2
+fi
+app=$1
+release=$2
+if [ ! -f "$app" ] || [ ! -x "$app" ]; then
+    echo "expected a built, executable app: $app" >&2
+    exit 2
+fi
+
+# Pin the build recipes, source hashes and toolchain together.
+nixpkgs=github:NixOS/nixpkgs/9aa1957a97793db1ac0df0b9f6a9d1da286a24f9
+build() {
+    nix --extra-experimental-features 'nix-command flakes' build \
+        --no-link --print-out-paths "$nixpkgs#legacyPackages.x86_64-linux.pkgsStatic.$1"
+}
+bwrap=$(build bubblewrap)
+busybox=$(build busybox)
+bwrap_source=$(build bubblewrap.src)
+busybox_source=$(build busybox.src)
+
+mkdir -- "$release"
+mkdir -- "$release/libexec" "$release/sources"
+install -m 755 -- "$app" "$release/$(basename -- "$app")"
+install -m 755 -- "$bwrap/bin/bwrap" "$release/libexec/bwrap"
+install -m 755 -- "$busybox/bin/busybox" "$release/libexec/busybox"
+cp -R -- "$bwrap_source" "$release/sources/bubblewrap"
+cp -R -- "$busybox_source" "$release/sources/busybox"
+(
+    cd "$release"
+    printf 'Build recipes and patches: %s\n' "$nixpkgs" > sources/PROVENANCE
+    sha256sum libexec/bwrap libexec/busybox >> sources/PROVENANCE
+)

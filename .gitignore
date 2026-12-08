@@ -1,0 +1,35 @@
+# Cargo build output (including independent crates).
+target/
+
+# Local application configuration and credentials.
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.key
+*.pem
+*.p12
+*.pfx
+
+# Local databases and runtime state.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+/executor-state/
+
+# Editor and temporary files.
+.idea/
+.vscode/
+*.swp
+*.tmp
+*.log
+.DS_Store
+
+# Local engineering review material.
+/TARU_EXECUTION_SECURITY_AUDIT.md
+/TARU_FILTERING_V1_COMPLETION_PLAN.md
+/Taru_Developer_Setup_Review.pdf
+/Taru_Multitenant_Enforcement_Architecture.pdf
